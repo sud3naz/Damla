@@ -1,5 +1,7 @@
 import { Asset, Horizon, Keypair, Operation, TransactionBuilder } from '@stellar/stellar-sdk'
 
+import { amountUnits, assetId, parseAsset } from './assets.js'
+
 const servers = new Map()
 
 export function server(net) {
@@ -60,24 +62,34 @@ export async function friendbot(net, publicKey) {
   if (!res.ok) throw new Error(`friendbot ${res.status}: ${await res.text()}`)
 }
 
-/**
- * Direct-market quote: how much XLM does `amount` USDC buy right now on the
- * XLM/USDC pair (order book + liquidity pool), with no intermediate hops.
- * Returns a 7-decimal string, or null when the pair has no liquidity.
- */
-export async function quoteStrictSend(net, amount) {
+/** Quote an eligible classic asset. The chosen intermediate assets are locked in the XDR. */
+export async function quotePurchase(net, amount, destination = 'native', fixedPath = null) {
+  const asset = parseAsset(destination)
   const u = new URL('/paths/strict-send', net.horizon)
   u.searchParams.set('source_asset_type', 'credit_alphanum4')
   u.searchParams.set('source_asset_code', net.usdc.code)
   u.searchParams.set('source_asset_issuer', net.usdc.issuer)
   u.searchParams.set('source_amount', amount)
-  u.searchParams.set('destination_assets', 'native')
+  u.searchParams.set('destination_assets', assetId(asset))
   let res = await fetch(u)
   if (res.status === 429) { await new Promise((r) => setTimeout(r, 2500)); res = await fetch(u) }
   if (!res.ok) { const e = new Error(`horizon paths ${res.status}`); e.response = { status: res.status }; throw e }
   const data = await res.json()
-  const direct = data._embedded.records.find((r) => r.path.length === 0)
-  return direct ? direct.destination_amount : null
+  const routes = []
+  for (const r of data._embedded.records) {
+    if (!Array.isArray(r.path) || r.path.length > 5 || !/^\d+(\.\d{1,7})?$/.test(r.destination_amount) || Number(r.destination_amount) <= 0) continue
+    if (r.destination_asset_type && (asset.issuer ? r.destination_asset_code !== asset.code || r.destination_asset_issuer !== asset.issuer : r.destination_asset_type !== 'native')) continue
+    const path = r.path.map(a => parseAsset(a.asset_type === 'native' ? 'native' : { code: a.asset_code, issuer: a.asset_issuer }))
+    if (fixedPath && (path.length !== fixedPath.length || path.some((a, i) => assetId(a) !== assetId(fixedPath[i])))) continue
+    routes.push({ amount: r.destination_amount, path })
+  }
+  routes.sort((a, b) => amountUnits(a.amount) === amountUnits(b.amount) ? 0 : amountUnits(a.amount) > amountUnits(b.amount) ? -1 : 1)
+  return routes[0] || null
+}
+
+/** Legacy callers deliberately request the direct USDC/XLM pair only. */
+export async function quoteStrictSend(net, amount) {
+  return (await quotePurchase(net, amount, 'native', []))?.amount || null
 }
 
 /** Direct XLM cost for receiving exactly `amount` USDC, with no intermediate assets. */

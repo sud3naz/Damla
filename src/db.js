@@ -59,6 +59,10 @@ export function openDb(path) {
   if (!cols.includes('mode')) db.exec("ALTER TABLE plans ADD COLUMN mode TEXT NOT NULL DEFAULT 'individual'")
   if (!cols.includes('setup_hash')) db.exec('ALTER TABLE plans ADD COLUMN setup_hash TEXT')
   if (!cols.includes('setup_xdr')) db.exec('ALTER TABLE plans ADD COLUMN setup_xdr TEXT')
+  if (!cols.includes('destination_code')) db.exec("ALTER TABLE plans ADD COLUMN destination_code TEXT NOT NULL DEFAULT 'XLM'")
+  if (!cols.includes('destination_issuer')) db.exec('ALTER TABLE plans ADD COLUMN destination_issuer TEXT')
+  if (!cols.includes('purchase_path')) db.exec("ALTER TABLE plans ADD COLUMN purchase_path TEXT NOT NULL DEFAULT '[]'")
+  db.exec('CREATE INDEX IF NOT EXISTS plans_wallet_network ON plans(user, network, created_at DESC)')
   return db
 }
 

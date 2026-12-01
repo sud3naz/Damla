@@ -30,6 +30,9 @@
   var walletBtn = document.getElementById('wallet-connect');
   var connectedAddr = null;
   var api = window.freighterApi || null;
+  var connection = null;
+  var backgroundCheck = null;
+  var revision = 0;
 
   window.damlaWallet = {
     get address() { return connectedAddr; },
@@ -37,6 +40,7 @@
     get api() { return api; },
     apiBase: API,
     connect: connect,
+    refresh: refreshAddress,
     passphrase: function (n) {
       return (n || net) === 'mainnet'
         ? 'Public Global Stellar Network ; September 2015'
@@ -46,8 +50,36 @@
 
   function shortAddr(a) { return a.slice(0, 4) + '…' + a.slice(-4); }
 
-  async function connect() {
-    if (connectedAddr) return connectedAddr;
+  function renderWallet() {
+    if (!walletBtn) return;
+    var L = window.damlaI18n;
+    walletBtn.textContent = connectedAddr ? shortAddr(connectedAddr) : (L ? L.t('app.connect.button') : 'Connect wallet');
+    walletBtn.classList.toggle('connected', Boolean(connectedAddr));
+    walletBtn.title = connectedAddr || '';
+    walletBtn.disabled = Boolean(connectedAddr);
+  }
+
+  function setAddress(address) {
+    if (connectedAddr === address) return;
+    connectedAddr = address;
+    renderWallet();
+    document.dispatchEvent(new CustomEvent('damla:connected', { detail: { address: address } }));
+  }
+
+  async function refreshAddress() {
+    if (connection) return connection;
+    if (!api || !walletBtn) return null;
+    var check = ++revision, address = null;
+    try {
+      var allowed = await api.isAllowed();
+      var result = allowed && allowed.isAllowed && !allowed.error ? await api.getAddress() : null;
+      if (result && !result.error && result.address) address = result.address;
+    } catch (e) {}
+    if (check === revision) setAddress(address);
+    return address;
+  }
+
+  async function requestWalletAccess() {
     if (!api) { window.open('https://freighter.app', '_blank', 'noopener'); return null; }
     try {
       var c = await api.isConnected();
@@ -56,31 +88,30 @@
       if (access && access.error) throw new Error(access.error.message || 'declined');
       var addr = access && access.address;
       if (!addr) return null;
-      connectedAddr = addr;
-      walletBtn.textContent = shortAddr(addr);
-      walletBtn.classList.add('connected');
-      walletBtn.title = addr;
-      walletBtn.disabled = true;
-      document.dispatchEvent(new CustomEvent('damla:connected', { detail: { address: addr } }));
+      setAddress(addr);
       return addr;
     } catch (e) { return null; }
   }
 
-  if (walletBtn) walletBtn.addEventListener('click', connect);
+  function connect() {
+    if (connection) return connection;
+    if (connectedAddr) return Promise.resolve(connectedAddr);
+    ++revision;
+    connection = requestWalletAccess().finally(function () { connection = null; });
+    return connection;
+  }
 
-  // silently restore a previously allowed connection
+  function refreshInBackground() {
+    if (!document.hidden && !backgroundCheck)
+      backgroundCheck = refreshAddress().finally(function () { backgroundCheck = null; });
+  }
+
+  if (walletBtn) walletBtn.addEventListener('click', connect);
   if (api && walletBtn) {
-    api.isAllowed().then(function (r) {
-      if (r && r.isAllowed) return api.getAddress();
-    }).then(function (r) {
-      if (r && r.address) {
-        connectedAddr = r.address;
-        walletBtn.textContent = shortAddr(r.address);
-        walletBtn.classList.add('connected');
-        walletBtn.title = r.address;
-        walletBtn.disabled = true;
-        document.dispatchEvent(new CustomEvent('damla:connected', { detail: { address: r.address } }));
-      }
-    }).catch(function () {});
+    document.addEventListener('damla:language', renderWallet);
+    document.addEventListener('visibilitychange', refreshInBackground);
+    window.addEventListener('focus', refreshInBackground);
+    setInterval(refreshInBackground, 3000);
+    refreshInBackground();
   }
 })();

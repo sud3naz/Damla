@@ -10,6 +10,43 @@ An additional four-purchase run with a deliberately skipped second purchase is r
 
 Damla lets a user say **"buy 25 USDC worth of XLM every 3 days, 12 times, starting Monday"** and walk away. The user approves the plan once in Freighter; after that, USDC→XLM purchases execute automatically on Stellar's DEX. Funds never leave the user's account until each purchase settles, and no smart contract ever holds custody or authority.
 
+## Month-two development
+
+The branch `feature/month-two-assets-and-plans` adds:
+
+- **Asset selection:** XLM or a classic Stellar asset entered as `CODE:ISSUER`.
+  The payment asset remains the network's configured USDC. An issuer alone or
+  a standalone Soroban contract address is not an eligible DEX identity.
+- **Preflight:** issuer existence, exact asset identity, current USDC path and
+  estimated receipt, wallet trustline authorization and receiving capacity.
+  Invalid identities, missing paths and ineligible wallets block drafting
+  before channel funding.
+- **One approval:** the selected destination and up to five intermediate
+  assets are bound to each purchase hash. `review.js` independently verifies
+  them and fetches a quote for the identical route from pinned Horizon.
+  A later quote never changes a signed route or its minimum receipt.
+- **My Plans:** `plans.html` discovers plans on the server by connected wallet
+  and selected network, including counts, next checks, skip reasons and
+  explorer links. Results are paginated. Public metadata grants no stop/export
+  capability; those actions still require the original browser's plan token.
+- **Compatibility:** existing SQLite rows migrate additively to native XLM
+  with a direct path. `quoteAmount`/`receivedAmount` are the generic response
+  fields; legacy XLM aliases are null for non-native destinations.
+
+`npm run proof:asset` uses new, disposable testnet accounts to issue a synthetic
+DMLA asset, make a USDC market and execute four scheduled purchases after one
+simulated wallet authorization. It never loads a mainnet key. Evidence is
+written to `docs/PROOF-asset-testnet.md` only after all purchases and cleanup
+succeed. This is a protocol proof, not a recorded Freighter UI session.
+
+The new list API is `GET /api/plans?network=testnet&user=G...&limit=20&offset=0`.
+The quote API accepts `asset=CODE:ISSUER` (or `native`) and optionally `address`.
+Plan creation accepts `destinationAsset: { code, issuer }` (native XLM uses a
+null issuer). Existing requests without a destination remain native XLM.
+
+Deployment requires updating **both** the API service and the static frontend.
+Deploy the API first, then the frontend. Keep mainnet pilot gates unchanged.
+
 ## Why
 
 Recurring buys (DCA) are one of the most used retail features on Coinbase and Binance, yet there is no self-custodial, on-chain equivalent. On most chains small weekly purchases are uneconomical because of gas; on Stellar a transaction costs a fraction of a cent, so small and frequent buying is economical for the first time. A scan of the Stellar ecosystem directory (900+ projects) found scheduled *payments* and generic automation primitives, but no product doing recurring *purchases*.

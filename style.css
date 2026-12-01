@@ -20,3 +20,20 @@
 .field label,.adv summary{font-size:13px}
 .hint,.quote,.acct,.wallet,.summary .row,.preview li,.schedule li,.side-note{font-size:12px}
 .preview-marks,.footer-in,.mini{font-size:11px}
+
+/* Asset identity and wallet-wide plan tracking. */
+.asset-picker { margin: 1.5rem 0; }
+.asset-picker > label, #custom-asset label { display:block; font-weight:700; margin:1rem 0 .6rem; }
+.asset-picker select, .asset-picker input { width:100%; padding:1rem; border:1px solid var(--line, #dce3e3); border-radius:12px; background:var(--paper, #fff); color:inherit; font:inherit; }
+.asset-preview { margin-top:1rem; padding:1rem; border:1px solid #dce3e3; border-radius:12px; font-size:.95rem; }
+.asset-preview p { margin:.5rem 0 0; }
+.asset-issuer { overflow-wrap:anywhere; font-size:.875rem; line-height:1.6; }
+.wallet-plan { margin:1.25rem 0; padding:1.5rem; }
+.wallet-plan-head { display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
+.wallet-plan-head h2 { font-size:1.4rem; margin:0; }
+.wallet-plan details summary { cursor:pointer; padding:1rem 0; font-weight:700; }
+.table-scroll { overflow-x:auto; }
+#plans-wallet { overflow-wrap:anywhere; }
+#plans-list .summary { margin:1rem 0; }
+@media(max-width:700px) { .site-header nav { flex-wrap:wrap; } .wallet-plan { padding:1rem; } .wallet-plan .summary .row { align-items:flex-start; gap:1rem; } }
+@media(max-width:510px) { body[data-title-key="title.plans"] .net-switch, body[data-title-key="title.app"] .net-switch { display:flex; } body[data-title-key="title.plans"] .app-head { flex-wrap:wrap; gap:12px; } }

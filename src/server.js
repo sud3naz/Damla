@@ -3,9 +3,11 @@ import { readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { Asset, Operation, StrKey, Transaction, TransactionBuilder } from '@stellar/stellar-sdk'
 import { LIMITS, NETWORKS, UNITS, SERVER, enabledNetworks } from './config.js'
-import { PlanError, abandonDraft, cancelPlan, createDraft, exportPlan, finalize, publicPlan } from './plan.js'
+import { PlanError, abandonDraft, cancelPlan, createDraft, exportPlan, finalize, listPlans, publicPlan, floorFromQuote } from './plan.js'
 import { authorizeSingle, recoverAuthorization } from './single.js'
-import { balances, loadAccountOrNull, quoteStrictReceive, quoteStrictSend, resultCodes, server as horizon, submitXdr, usdcAsset } from './horizon.js'
+import { balances, loadAccountOrNull, quoteStrictReceive, quotePurchase, resultCodes, server as horizon, submitXdr, usdcAsset } from './horizon.js'
+
+import { AssetError, amountUnits, assetId, parseAsset, receiveCheck, spendCheck } from './assets.js'
 
 const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
@@ -130,7 +132,7 @@ export function createServer(db, { webRoot, isSubmitting = () => false } = {}) {
       try {
         return await api(req, res, url, origin, ip)
       } catch (err) {
-        if (err instanceof PlanError) return json(res, err.status, { error: err.message }, origin)
+        if (err instanceof PlanError || err instanceof AssetError) return json(res, err.status, { error: err.message }, origin)
         if (err?.response?.status === 429) return json(res, 503, { error: 'Horizon is rate-limiting this server, try again in a minute' }, origin)
         console.error('api error', req.method, url.pathname, err?.stack || err)
         return json(res, 500, { error: 'internal error' }, origin)
@@ -164,8 +166,24 @@ export function createServer(db, { webRoot, isSubmitting = () => false } = {}) {
       const net = netFrom(q)
       const amount = q.get('amount') || '1'
       if (!/^\d+(\.\d{1,7})?$/.test(amount) || Number(amount) <= 0) throw new PlanError('bad amount')
-      const xlm = await quoteStrictSend(net, amount)
-      return json(res, 200, { network: net.key, amount, xlm, priceUsdcPerXlm: xlm ? (Number(amount) / Number(xlm)).toFixed(7) : null }, origin)
+      const ceiling = Number(q.get('ceiling') || 25)
+      if (!LIMITS.ceilings.includes(ceiling)) throw new PlanError('invalid price ceiling')
+      const destinationAsset = parseAsset(q.get('asset') || 'native')
+      if (assetId(destinationAsset) === assetId(net.usdc)) throw new PlanError('choose an asset different from USDC')
+      const issuerExists = !destinationAsset.issuer || Boolean(await loadAccountOrNull(net, destinationAsset.issuer))
+      const route = issuerExists ? await quotePurchase(net, amount, destinationAsset, q.has('asset') ? null : []) : null
+      const address = q.get('address')
+      if (address && !StrKey.isValidEd25519PublicKey(address)) throw new PlanError('bad address')
+      const account = address ? await loadAccountOrNull(net, address) : null
+      const check = address ? receiveCheck(account, destinationAsset, route?.amount || '0') : { receivable: false, reason: 'connect_wallet' }
+      const floorAmount = route ? floorFromQuote(route.amount, ceiling) : null
+      const spending = address ? spendCheck(account, net, amount) : { spendable: false, reason: 'connect_wallet' }
+      const reason = !issuerExists ? 'issuer_missing' : !route ? 'no_path' : amountUnits(floorAmount) === 0n ? 'zero_floor' : !check.receivable ? check.reason : !spending.spendable ? spending.reason : null
+      return json(res, 200, { network: net.key, amount, destinationAsset, issuerExists, floorAmount, ceiling,
+        quoteAmount: route?.amount || null, path: route?.path || null, receivable: check.receivable, spendable: spending.spendable, reason,
+        eligible: reason === null,
+        xlm: destinationAsset.issuer ? null : route?.amount || null,
+        priceUsdcPerXlm: !destinationAsset.issuer && route ? (Number(amount) / Number(route.amount)).toFixed(7) : null }, origin)
     }
 
     if (req.method === 'GET' && p === '/api/account') {
@@ -221,6 +239,15 @@ export function createServer(db, { webRoot, isSubmitting = () => false } = {}) {
         const rc = resultCodes(err)
         return json(res, 400, { error: 'submit failed', tx: rc.tx, ops: rc.ops }, origin)
       }
+    }
+
+    if (req.method === 'GET' && p === '/api/plans') {
+      const net = netFrom(q)
+      const user = q.get('user') || ''
+      if (!StrKey.isValidEd25519PublicKey(user)) throw new PlanError('bad address')
+      const limit = Number(q.get('limit') || 20), offset = Number(q.get('offset') || 0)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isSafeInteger(offset) || offset < 0) throw new PlanError('invalid pagination')
+      return json(res, 200, listPlans(db, user, net.key, { limit, offset }), origin)
     }
 
     if (req.method === 'POST' && p === '/api/plans') {

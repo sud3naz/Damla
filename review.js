@@ -30,10 +30,25 @@
     return !tx.ledgerBounds && !tx.minAccountSequenceLedgerGap && !(tx.extraSigners || []).length;
   }
   function txFromXdr(sdk, xdr, net) { return new sdk.Transaction(xdr, net.passphrase); }
+  function asset(value, sdk) {
+    if (value == null || value === 'native' || value === 'XLM') return { code: 'XLM', issuer: null };
+    if (typeof value === 'string') { var parts = value.split(':'); value = { code: parts[0], issuer: parts[1] }; }
+    insist(value && typeof value === 'object', 'invalid asset');
+    if (value.code === 'XLM' && value.issuer === null) return { code: 'XLM', issuer: null };
+    insist(/^[a-zA-Z0-9]{1,12}$/.test(value.code) && sdk.StrKey.isValidEd25519PublicKey(value.issuer || ''), 'invalid asset code or issuer');
+    return { code: value.code, issuer: value.issuer };
+  }
+  function assetKey(a) { return a.issuer ? a.code + ':' + a.issuer : 'native'; }
+  function sameAsset(a, b) { return a.isNative() ? !b.issuer : a.code === b.code && a.issuer === b.issuer; }
   function verifyDraft(draft, intent, options) {
     options = options || {};
     var sdk = options.sdk || root.StellarSdk;
     insist(sdk && sdk.Transaction && sdk.Keypair, 'Stellar verifier unavailable');
+    var destination = asset(intent.destinationAsset, sdk);
+    var approvedPath = (draft.path || []).map(function (a) { return asset(a, sdk); });
+    insist(approvedPath.length <= 5, 'invalid purchase path');
+    insist(assetKey(asset(draft.destinationAsset, sdk)) === assetKey(destination), 'destination asset changed');
+    if (options.path) insist(options.path.length === approvedPath.length && options.path.every(function (a, i) { return assetKey(asset(a, sdk)) === assetKey(approvedPath[i]); }), 'independent path differs');
     var net = NETS[intent.network];
     insist(net && draft.network === intent.network, 'wrong network');
     insist(draft.mode === 'single' && draft.user === intent.user, 'wrong plan owner or mode');
@@ -47,10 +62,11 @@
     var intendedFirst = intent.start ? Math.max(now, Number(intent.start)) : now;
     insist(Number.isSafeInteger(t0) && t0 >= intendedFirst - 120 && t0 <= intendedFirst + 180, 'first purchase time changed');
     insist(Array.isArray(draft.txs) && draft.txs.length === count && draft.cleanup && draft.authorization, 'incomplete transaction set');
-    var quote = stroops(options.quoteXlm);
+    var quote = stroops(options.quoteAmount || options.quoteXlm);
     var floor = stroops(draft.destMin);
     var expectedFloor = quote * 100n / BigInt(100 + Number(intent.ceiling));
     insist(quote > 0n && floor > 0n && floor >= expectedFloor, 'price floor is lower than the independent Horizon quote allows; retry if the market moved');
+    if (options.routeAmount != null) insist(stroops(options.routeAmount) >= floor, 'approved route cannot satisfy the reviewed price floor');
     var startSeq = BigInt(draft.startSeq);
     var channel = sdk.Keypair.fromPublicKey(draft.channel);
     var hashes = [];
@@ -65,7 +81,7 @@
       insist(tx.operations.length === 1, 'unexpected purchase operation');
       var op = tx.operations[0];
       insist(op.type === 'pathPaymentStrictSend' && op.source === intent.user && op.destination === intent.user, 'payment direction changed');
-      insist(op.sendAsset.code === 'USDC' && op.sendAsset.issuer === net.issuer && op.destAsset.isNative() && op.path.length === 0, 'payment asset or route changed');
+      insist(op.sendAsset.code === 'USDC' && op.sendAsset.issuer === net.issuer && sameAsset(op.destAsset, destination) && op.path.length === approvedPath.length && op.path.every(function (a, i) { return sameAsset(a, approvedPath[i]); }), 'payment asset or route changed');
       insist(stroops(op.sendAmount) === stroops(intent.amount) && stroops(op.destMin) === floor, 'payment amount or floor changed');
       insist(tx.signatures.length === 1 && channel.verify(tx.hash(), signatureBytes(tx.signatures[0])), 'channel signature missing');
       hashes.push(hash);
@@ -76,7 +92,7 @@
     insist(BigInt(cleanup.sequence) === startSeq + BigInt(count + 1) && BigInt(cleanup.minAccountSequence || -1) === startSeq && !cleanup.minAccountSequenceAge && cleanPreconditions(cleanup), 'cleanup preconditions changed');
     insist(Number(cleanup.timeBounds.minTime) === 0 && Number(cleanup.timeBounds.maxTime) === 0, 'cleanup cannot run immediately');
     insist(cleanup.operations.length === count || cleanup.operations.length === count + 1, 'unexpected cleanup operation');
-    hashes.forEach(function (hash, i) { insist(isPlainSignerOp(cleanup.operations[i], intent.user, hash, 0), 'cleanup does not remove an exact purchase signer'); });
+    hashes.forEach(function (hash, i) { insist(cleanup.operations[i].source === intent.user && isPlainSignerOp(cleanup.operations[i], intent.user, hash, 0), 'cleanup does not remove an exact purchase signer'); });
     if (cleanup.operations.length === count + 1) {
       var merge = cleanup.operations[count];
       insist(merge.type === 'accountMerge' && (!merge.source || merge.source === draft.channel) && sdk.StrKey.isValidEd25519PublicKey(merge.destination), 'unexpected cleanup operation');
@@ -90,10 +106,13 @@
     insist(Number(setup.timeBounds.minTime) === 0 && Number(setup.timeBounds.maxTime) <= now + 1200 && Number(setup.timeBounds.maxTime) > now, 'unexpected setup expiry');
     var weight = setup.operations[0].signer && setup.operations[0].signer.weight;
     insist(Number.isInteger(weight) && weight >= 1 && weight <= 255, 'invalid signer weight');
+    if (options.signerWeight != null) insist(weight >= options.signerWeight, 'authorization signer weight is below independent account thresholds');
     hashes.forEach(function (hash, i) { insist(isPlainSignerOp(setup.operations[i], intent.user, hash, weight), 'setup does not authorize an exact reviewed transaction'); });
-    return { network: intent.network, user: intent.user, count: count, amount: String(intent.amount), firstTime: t0, periodSeconds: period, floorXlm: String(draft.destMin), quoteXlm: String(options.quoteXlm), reserveXlm: (count + 1) * 0.5, setupHash: hex(setup.hash()) };
+    return { network: intent.network, user: intent.user, count: count, amount: String(intent.amount), firstTime: t0, periodSeconds: period, destinationAsset: destination, path: approvedPath, floorAmount: String(draft.destMin), quoteAmount: String(options.quoteAmount || options.quoteXlm), floorXlm: String(draft.destMin), quoteXlm: String(options.quoteXlm), reserveXlm: (count + 1) * 0.5, setupHash: hex(setup.hash()) };
   }
-  async function trustedQuote(network, amount) {
+  async function trustedQuote(network, amount, destinationValue, fixedPath, user) {
+    var sdk = root.StellarSdk;
+    var destination = asset(destinationValue, sdk);
     var net = NETS[network];
     insist(net, 'wrong network');
     var u = new URL('/paths/strict-send', net.horizon);
@@ -101,14 +120,41 @@
     u.searchParams.set('source_asset_code', 'USDC');
     u.searchParams.set('source_asset_issuer', net.issuer);
     u.searchParams.set('source_amount', String(amount));
-    u.searchParams.set('destination_assets', 'native');
+    u.searchParams.set('destination_assets', assetKey(destination));
     var response = await fetch(u.toString());
     insist(response.ok, 'independent Horizon quote unavailable');
     var data = await response.json();
-    var direct = data._embedded.records.find(function (r) { return Array.isArray(r.path) && r.path.length === 0; });
-    insist(direct && direct.destination_amount, 'direct USDC/XLM market unavailable');
+    var routes = data._embedded.records.filter(function (r) {
+      if (!Array.isArray(r.path) || r.path.length > 5) return false;
+      if (r.destination_asset_type && (destination.issuer ? r.destination_asset_code !== destination.code || r.destination_asset_issuer !== destination.issuer : r.destination_asset_type !== 'native')) return false;
+      return /^\d+(\.\d{1,7})?$/.test(r.destination_amount) && stroops(r.destination_amount) > 0n;
+    });
+    routes.sort(function (a, b) { var x = stroops(a.destination_amount), y = stroops(b.destination_amount); return x === y ? 0 : x > y ? -1 : 1; });
+    // Older callers omitted a destination and only ever approved a direct XLM route.
+    var path = fixedPath || (destinationValue == null ? [] : null);
+    var route = routes.find(function (r) {
+      return !path || r.path.length === path.length && r.path.every(function (a, i) {
+        return assetKey(asset(a.asset_type === 'native' ? 'native' : { code: a.asset_code, issuer: a.asset_issuer }, sdk)) === assetKey(asset(path[i], sdk));
+      });
+    });
+    insist(route, 'approved USDC purchase path unavailable');
+    // A server must not lower the market reference by choosing a poor route.
+    var best = destinationValue == null ? route : routes[0];
+
+    var signerWeight = null;
+    if (user) {
+      insist(sdk.StrKey.isValidEd25519PublicKey(user), 'invalid wallet');
+      var accountResponse = await fetch(new URL('/accounts/' + encodeURIComponent(user), net.horizon).toString());
+      insist(accountResponse.ok, 'independent wallet thresholds unavailable');
+      var account = await accountResponse.json();
+      var high = Number(account.thresholds && account.thresholds.high_threshold || 0);
+      var medium = Number(account.thresholds && account.thresholds.med_threshold || 0);
+      var master = (account.signers || []).find(function (signer) { return signer.key === user; });
+      insist(master && Number(master.weight) >= high, 'wallet cannot approve this setup alone');
+      signerWeight = Math.max(1, high, medium);
+    }
     var networkTime = Date.parse(response.headers.get('Date') || '');
-    return { amount: direct.destination_amount, now: Number.isFinite(networkTime) ? Math.floor(networkTime / 1000) : Math.floor(Date.now() / 1000) };
+    return { signerWeight: signerWeight, amount: best.destination_amount, routeAmount: route.destination_amount, path: route.path.map(function (a) { return asset(a.asset_type === 'native' ? 'native' : { code: a.asset_code, issuer: a.asset_issuer }, sdk); }), now: Number.isFinite(networkTime) ? Math.floor(networkTime / 1000) : Math.floor(Date.now() / 1000) };
   }
   root.damlaReview = { verifyDraft: verifyDraft, trustedQuote: trustedQuote };
 })(typeof window !== 'undefined' ? window : globalThis);
