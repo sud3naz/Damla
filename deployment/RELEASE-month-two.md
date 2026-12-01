@@ -5,6 +5,54 @@ source and security findings before creating an artifact. It targets the existin
 `sud3naz/Damla` repository, Vercel project `damla`, `damla.website`, and existing
 VPS API. No new project, domain, treasury, or mainnet access is implied.
 
+## Fresh YorkHost server
+
+The replacement server is `82.41.119.148` (Debian 13); its API hostname is
+`api.damla.website`. This is a fresh installation, not a recovered copy of the
+unreachable `103.244.227.82` server. Do not copy an unverified local database or
+replace a database after accepting new plans. Install the verified official
+Node.js 24 LTS binary (the service requires `/usr/bin/node` and `node:sqlite`),
+Caddy, the allowlisted API payload and the existing hardened systemd units.
+
+Start with an empty database and no mainnet treasury, `DAMLA_MAINNET_ENABLED=0`,
+an empty pilot allowlist and a 1 USDC mainnet cap. Testnet may use Friendbot when
+no treasury is configured. These values are installation defaults, not recovered
+production settings. Never label this as a completed mainnet migration.
+
+Before restoring any old database, stop the new service and reconcile its plans
+against Stellar. The enabled-network flag controls new creation, not execution
+of existing rows: the trigger can process recovered mainnet plans even when
+new mainnet creation is disabled. Reconcile the old worker, authoritative
+database, authorization state and treasury/pilot settings before mainnet use.
+Keep any exported envelopes and channel secrets out of deployment artifacts.
+
+## Deployment verified on 1 December 2026
+
+- API: `https://api.damla.website`, A record `82.41.119.148`; TLS and production
+  CORS checked. Node.js `24.23.0`, Caddy `2.11.2`; localhost-only application
+  listener, dedicated `damla` user and the existing hardened unit are active.
+- Deployed API archive SHA-256:
+  `fb9132efd733b379877715535c213da777ed3d25e7a0b5fba5fb15adae193723`.
+- Vercel production: `dpl_76MzJ1SpqjwDjE7Epoj1YzeiZ5jm`,
+  `https://damla-gr8cxo5r1-omermetehanizal-9130s-projects.vercel.app`, aliased to
+  `damla.website`; `www` redirects to it. All public pages and the locale
+  function returned HTTP 200. Deployed config/app/verifier/list/vendor bytes
+  matched the reviewed site payload.
+- All 74 tests passed under the deployed Linux/Node runtime. The public API
+  scheduler completed four testnet DMLA purchases and cleanup; see
+  [transaction evidence](../docs/PROOF-api-asset-testnet.md). The signature was
+  simulated; this is not real Freighter acceptance.
+- Consistent SQLite backup integrity and private permissions were checked.
+  Backup and health-watch timers are enabled. The temporary preview CORS origin
+  was removed after verification. No old database, mainnet treasury or local
+  environment secret was copied to this server; mainnet remains disabled.
+
+The previous frontend deployment,
+`https://damla-df8xy7qkn-omermetehanizal-9130s-projects.vercel.app`, points to the
+unreachable old API. Do not promote it unchanged as a rollback. A compatible
+frontend rollback must retain the new endpoint, and a backend rollback must
+preserve the asset/path semantics of any plans accepted since this release.
+
 ## Prepare and verify
 
 1. Run tests on the final reviewed snapshot. Record the commit and any approved
@@ -26,8 +74,8 @@ VPS API. No new project, domain, treasury, or mainnet access is implied.
    only a minimal package descriptor and the three validated project identifiers;
    no Vercel credentials are copied. `api.tar.gz` and each constituent API and
    site file are recorded in `SHA256-MANIFEST.json`. A separate `evidence/`
-   directory contains the explicitly listed proof, checklist and screenshots;
-   `RELEASE.md` contains this runbook. They are hashed in the same manifest but
+   directory preserves source-relative documentation, proof and screenshot paths;
+   `RELEASE.md` links to this runbook under `evidence/deployment/`. They are hashed in the same manifest but
    excluded from the deployable API and site payloads. Equal input bytes produce
    the same archive and manifest. Review the inventory and hashes; preserve the
    manifest with the release. Secure the artifact even though it contains no

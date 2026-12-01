@@ -55,10 +55,17 @@ revision to the grant agreement or a declaration that every delivery is complete
 - `npm run proof:asset`: four scheduled non-XLM purchases on real Stellar testnet;
   writes `PROOF-asset-testnet.md` only on full success. The wallet signature is
   simulated with a throwaway test key; this is not a Freighter UI recording.
+- `DAMLA_PROOF_API=https://api.damla.website npm run proof:asset`: separate
+  four-purchase test through the deployed HTTPS API and persistent scheduler;
+  all purchases and cleanup succeeded, zero pre-authorized signers remain.
+  [Public API proof](PROOF-api-asset-testnet.md) and
+  [live plan history](https://damla.website/plan.html?id=be19743e0717820108310ca4b1f910fa).
 - `month-two-asset-preview.jpg`: local UI, real testnet quote, disconnected wallet.
 - `month-two-plans-screen.jpg`: local disconnected My Plans screen.
 - `month-two-asset-mobile.jpg` and `month-two-plans-mobile.jpg`: local 320 px
   mobile checks, with network selection visible and no horizontal page overflow.
+- `month-two-live-plan.jpg`: production-domain view of the deployed API's
+  completed four-purchase testnet plan, with actual receipt amounts and explorer links.
 - Independent reviews used GPT-6.2 Astra (security), GPT-6.2 Sol (product),
   GPT-6.1 Terra (release preflight) and the user's Gemini Neon subscription.
   Review suggestions were checked against the code before changes were made.
@@ -72,12 +79,20 @@ revision to the grant agreement or a declaration that every delivery is complete
   The unchanged official browser SDK has a separate, currently unreachable TOML
   parser advisory documented in [SECURITY.md](../SECURITY.md).
 - Release packaging procedure: [deployment runbook](../deployment/RELEASE-month-two.md).
-- Public API HTTPS and VPS SSH timed out during release preflight on
-  1 December 2026. The frontend remains reachable, but the new `/plans.html`
-  route is not deployed. Server reachability must be restored before rollout.
-- [ ] Deploy API and static frontend together in compatibility-safe order, verify
-  public routes and the connected-wallet flow, then collect final release images.
-- [ ] Publish the final source and evidence to the existing GitHub repository.
+- Public API HTTPS and VPS SSH timed out during the initial release preflight on
+  1 December 2026; the new `/plans.html` route had not yet been deployed then.
+- The initial connectivity blocker was resolved using the user's replacement
+  YorkHost server `82.41.119.148`. A fresh testnet API is live at
+  `https://api.damla.website`; the existing `damla.website` project now serves the
+  new pages. This is a new empty database, not recovery of old production plans.
+- [x] Deploy API first and the static frontend second; verify HTTPS, public
+  routes, production CORS, exact JS asset hashes, quote checks and live plan history.
+- [x] Pass all 74 tests on the server's Node.js 24.23.0 / Debian 13 runtime;
+  verify a consistent SQLite backup and the backup/watch timers.
+- [ ] Complete the real Freighter connected-wallet flow and required recording.
+- [x] Publish a source/evidence review candidate in the existing repository:
+  [draft PR #2](https://github.com/sud3naz/Damla/pull/2). Final real-wallet
+  acceptance and merging remain pending.
 - [ ] Conduct the separately planned interviews/usability tests with ten real
   people across DeFi and traditional finance users and document their feedback.
 

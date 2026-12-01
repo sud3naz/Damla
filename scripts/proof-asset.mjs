@@ -12,7 +12,17 @@ import { createTrigger } from '../src/trigger.js'
 
 const net = NETWORKS.testnet
 net.treasurySecret = null // Never use an existing treasury or mainnet account in this proof.
-const db = openDb(':memory:'), api = server(net)
+const apiBase = process.env.DAMLA_PROOF_API || null
+if (apiBase && apiBase !== 'https://api.damla.website') throw Error('Public proof target must be the existing Damla API')
+const db = apiBase ? null : openDb(':memory:'), api = server(net)
+async function request(method, path, body) {
+  const response = await fetch(apiBase + path, { method, signal: AbortSignal.timeout(20000),
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined })
+  const data = await response.json()
+  if (!response.ok) throw Error(`Public API ${response.status}: ${data.error || 'request failed'}`)
+  return data
+}
 const issuer = sdk.Keypair.random(), maker = sdk.Keypair.random(), user = sdk.Keypair.random()
 const asset = new sdk.Asset('DMLA', issuer.publicKey()), destinationAsset = { code: asset.code, issuer: asset.issuer }
 const lines = [], links = []
@@ -31,6 +41,7 @@ async function send(key, operations, label) {
   return result
 }
 say(`# Damla non-XLM testnet proof\n\nRun: ${new Date().toISOString()}\n\nDestination: DMLA:${issuer.publicKey()}\n\nSynthetic DMLA has no monetary value. The test uses the configured Circle test USDC issuer; neither token is mainnet money.\n`)
+if (apiBase) say(`Public API: ${apiBase}. The deployed service builds, stores and executes this plan.\n`)
 for (const [purpose, key] of [['issuer', issuer], ['market maker', maker], ['user', user]]) {
   await friendbot(net, key.publicKey())
   say(`${purpose}: ${key.publicKey()}`)
@@ -45,7 +56,7 @@ await send(maker, [sdk.Operation.manageSellOffer({ selling: asset, buying: usdcA
 await send(user, [sdk.Operation.changeTrust({ asset: usdcAsset(net) }), sdk.Operation.changeTrust({ asset }), sdk.Operation.pathPaymentStrictReceive({ sendAsset: sdk.Asset.native(), sendMax, destination: user.publicKey(), destAsset: usdcAsset(net), destAmount: '100', path: [] })], 'User receives 100 test USDC')
 
 const intent = { network: 'testnet', user: user.publicKey(), destinationAsset, amount: '1', every: 1, unit: 'minutes', count: 4, ceiling: 25, mode: 'single' }
-const draft = await createDraft(db, intent)
+const draft = apiBase ? await request('POST', '/api/plans', intent) : await createDraft(db, intent)
 if (process.env.DAMLA_WALLET_LEDGER) appendFileSync(process.env.DAMLA_WALLET_LEDGER, `\n- Damla month-two proof — channel; Stellar TESTNET; ${draft.channel}; ${new Date().toISOString().slice(0, 10)}; funded by Friendbot; key cleared from in-memory DB after authorization.\n`)
 const context = { StellarSdk: sdk, URL, fetch }
 vm.runInNewContext(readFileSync(new URL('../review.js', import.meta.url), 'utf8'), context)
@@ -54,27 +65,29 @@ context.damlaReview.verifyDraft(draft, intent, { quoteAmount: quote.amount, rout
 say(`\nIndependent browser verifier accepted the asset, route and all hashes.\n\nChannel: ${draft.channel}\n\nPlan: ${draft.id}\n\nFloor: ${draft.destMin} DMLA per purchase.\n`)
 const setup = new sdk.Transaction(draft.authorization.xdr, net.passphrase)
 setup.sign(user) // One simulated wallet approval. No further user signatures below.
-const active = await authorizeSingle(db, draft.id, setup.toXDR())
+const active = apiBase ? await request('POST', `/api/plans/${draft.id}/authorize`, { signedXdr: setup.toXDR() }) : await authorizeSingle(db, draft.id, setup.toXDR())
 if (!active.channelKeyDestroyed) throw Error('Channel key not cleared')
 say(`One wallet authorization: [${draft.authorization.hash}](${txLink(draft.authorization.hash)})`)
-const trigger = createTrigger(db, { log: console.log })
+const trigger = apiBase ? null : createTrigger(db, { log: console.log })
+const getPlan = () => apiBase ? request('GET', `/api/plans/${draft.id}`) : publicPlan(db, draft.id)
 const deadline = now() + 8 * 60
 while (now() < deadline) {
-  await trigger.tick()
-  if (publicPlan(db, draft.id).status === 'done') break
+  if (trigger) await trigger.tick()
+  if ((await getPlan()).status === 'done') break
   await sleep(5000)
 }
-const final = publicPlan(db, draft.id)
+const final = await getPlan()
 say('\n| Purchase | Status | Received DMLA | Transaction |\n|---|---|---|---|')
 for (const t of final.txs.filter(t => t.kind === 'buy')) say(`| ${t.idx} | ${t.status} | ${t.receivedAmount || '—'} | [${t.hash}](${txLink(t.hash)}) |`)
 const cleanup = final.txs.find(t => t.kind === 'merge')
 say(`\nCleanup: ${cleanup.status}, [${cleanup.hash}](${txLink(cleanup.hash)})`)
 const remaining = (await api.loadAccount(user.publicKey())).signers.filter(s => s.type === 'preauth_tx')
 say(`\nRemaining pre-authorized signers: ${remaining.length}.`)
-const summary = listPlans(db, user.publicKey(), 'testnet').plans[0]
+const summary = (apiBase ? await request('GET', `/api/plans?network=testnet&user=${user.publicKey()}`) : listPlans(db, user.publicKey(), 'testnet')).plans.find(p => p.id === draft.id)
 say(`\nWallet list: ${summary.completedCount} completed, ${summary.skippedCount} skipped, next purchase ${summary.nextPurchaseAt ?? 'none'}.`)
 if (final.txs.some(t => t.status !== 'success') || remaining.length || summary.completedCount !== 4) throw Error('Incomplete proof; no success document generated')
 say('\nThis verifies the SDK/browser verifier and automatic trigger on the real testnet. The wallet approval was simulated with a throwaway key; it is not a recorded Freighter UI session.')
-writeFileSync(new URL('../docs/PROOF-asset-testnet.md', import.meta.url), lines.join('\n') + '\n')
-writeFileSync(new URL('../docs/proof-asset-testnet.json', import.meta.url), JSON.stringify({ generatedAt: new Date().toISOString(), ...final }, null, 2))
-db.close()
+const evidenceName = apiBase ? 'api-asset-testnet' : 'asset-testnet'
+writeFileSync(new URL(`../docs/PROOF-${evidenceName}.md`, import.meta.url), lines.join('\n') + '\n')
+writeFileSync(new URL(`../docs/proof-${evidenceName}.json`, import.meta.url), JSON.stringify({ generatedAt: new Date().toISOString(), apiBase, ...final }, null, 2))
+if (db) db.close()

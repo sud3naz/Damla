@@ -1,16 +1,22 @@
 # Damla
 
-**Non-custodial recurring XLM purchases on Stellar. No smart contract. Sign in one sitting.**
+**Non-custodial recurring purchases of eligible Stellar assets with USDC. No smart contract. One wallet approval.**
 
-🌐 **Live (mainnet pilot):** [damla.website](https://damla.website) · 📖 **Docs:** [damla.website/docs.html](https://damla.website/docs.html) · ❓ **FAQ:** [damla.website/faq.html](https://damla.website/faq.html) · ✅ **Testnet proof:** [docs/PROOF-testnet.md](docs/PROOF-testnet.md)
+🌐 **Live (testnet):** [damla.website](https://damla.website) · 📖 **Docs:** [damla.website/docs.html](https://damla.website/docs.html) · ❓ **FAQ:** [damla.website/faq.html](https://damla.website/faq.html) · ✅ **Deployed API proof:** [docs/PROOF-api-asset-testnet.md](docs/PROOF-api-asset-testnet.md)
+
+On 1 December 2026 the frontend and a fresh testnet API were deployed to the
+existing Vercel project and a replacement YorkHost server. The API is
+[api.damla.website](https://api.damla.website/api/health). Mainnet is disabled on
+this server: the prior production database, treasury and pilot configuration
+have not been recovered. This release does not migrate old plan history.
 
 An additional four-purchase run with a deliberately skipped second purchase is recorded in [docs/PROOF-skip-testnet.md](docs/PROOF-skip-testnet.md). The application now uses one Freighter approval to install exact-hash pre-authorizations; [docs/PROOF-single-testnet.md](docs/PROOF-single-testnet.md) records the new path.
 
 > *"Damlaya damlaya göl olur."* — Turkish proverb: drop by drop, a lake is formed.
 
-Damla lets a user say **"buy 25 USDC worth of XLM every 3 days, 12 times, starting Monday"** and walk away. The user approves the plan once in Freighter; after that, USDC→XLM purchases execute automatically on Stellar's DEX. Funds never leave the user's account until each purchase settles, and no smart contract ever holds custody or authority.
+Damla lets a user say **"buy 25 USDC worth of XLM every 3 days, 12 times, starting Monday"** and walk away. The user approves the plan once in Freighter; after that, purchases of XLM or a selected eligible asset execute automatically on Stellar's DEX. USDC stays in the user's account until each purchase settles, and no smart contract holds custody or authority.
 
-## Month-two development
+## Month-two release
 
 The branch `feature/month-two-assets-and-plans` adds:
 
@@ -38,6 +44,14 @@ DMLA asset, make a USDC market and execute four scheduled purchases after one
 simulated wallet authorization. It never loads a mainnet key. Evidence is
 written to `docs/PROOF-asset-testnet.md` only after all purchases and cleanup
 succeed. This is a protocol proof, not a recorded Freighter UI session.
+
+To verify the deployed builder, persistent storage and scheduler rather than
+an in-memory trigger, run
+`DAMLA_PROOF_API=https://api.damla.website npm run proof:asset`. The network
+remains fixed to testnet and the public target is restricted to that API.
+The successful four-purchase run and cleanup are recorded separately in
+[docs/PROOF-api-asset-testnet.md](docs/PROOF-api-asset-testnet.md). Its wallet
+signature is also simulated; a real Freighter recording remains outstanding.
 
 The new list API is `GET /api/plans?network=testnet&user=G...&limit=20&offset=0`.
 The quote API accepts `asset=CODE:ISSUER` (or `native`) and optionally `address`.
@@ -91,6 +105,7 @@ The timing and sequence behavior is exercised against the real testnet in [`scri
 |---|---|
 | `index.html`, `app.js`, `review.js` | planner, independent XDR/quote review, Freighter signing and activation |
 | `plan.html`, `plan-view.js` | plan page: every purchase with window, status, result hash; stop; export |
+| `plans.html`, `plans-view.js` | connected-wallet plan discovery, next purchases, outcomes and explorer links |
 | `docs.html`, `faq.html` | documentation |
 | `src/plan.js` | builds, channel-signs, verifies and stores plans (pure protocol logic) |
 | `src/trigger.js` | submits each purchase when its window opens; never burns a slot on a predictable failure |
@@ -116,7 +131,17 @@ API: `GET /api/health`, `GET /api/quote`, `GET /api/account`, `POST /api/plans` 
 
 ## Status
 
-Testnet: planner, signing, trigger, plan page, export, 1-minute demo cadence, test-USDC helper. Channel accounts are funded by a per-network treasury (`DAMLA_TESTNET_TREASURY_SECRET`, friendbot-fed; `DAMLA_MAINNET_TREASURY_SECRET`, 2.5 XLM per plan, merged back when the plan ends or the draft is abandoned). Mainnet also needs `DAMLA_MAINNET_ENABLED=1` and an explicit `DAMLA_MAINNET_PILOT_USERS` wallet allowlist; an empty list denies all mainnet drafts. Mainnet requires single approval and currently allows one unsigned funded draft at a time. The code defaults to a 250 USDC per-purchase beta cap; the pilot server is configured for 1 USDC. Surge pricing is handled with treasury-paid fee bumps, no user signature needed. Public opening requires an abuse-resistant draft-creation gate beyond the pilot address list. Security controls and residual risks: [SECURITY.md](SECURITY.md).
+The current replacement server runs testnet only, with a fresh database and
+Friendbot channel funding. Its four-purchase selected-asset API proof completed
+with zero remaining pre-authorized signers. Node.js 24.23.0 passed all 74 tests
+on Debian 13; HTTPS, backups and the health watchdog were checked. Mainnet is
+disabled, its allowlist is empty, its cap is 1 USDC, and no mainnet treasury is
+installed. Treasury-backed fee bumps and reserve recovery require a configured
+per-network treasury. Before mainnet recovery, reconcile the authoritative old
+database and chain state with the old worker stopped. The enabled-network flag
+blocks new plans, not trigger processing of recovered rows. Public opening also
+requires an abuse-resistant draft gate. See [SECURITY.md](SECURITY.md) and the
+[release procedure](deployment/RELEASE-month-two.md).
 
 ## Open question
 

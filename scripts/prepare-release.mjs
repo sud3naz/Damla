@@ -11,7 +11,7 @@ const apiFiles = [
   'package.json', 'package-lock.json',
   'src/assets.js', 'src/config.js', 'src/db.js', 'src/feebump.js', 'src/horizon.js',
   'src/main.js', 'src/plan.js', 'src/server.js', 'src/single.js', 'src/trigger.js',
-  'deployment/damla.service', 'deployment/damla-alert.service', 'deployment/damla-alert.sh',
+  'deployment/Caddyfile.snippet', 'deployment/damla.service', 'deployment/damla-alert.service', 'deployment/damla-alert.sh',
   'deployment/damla-backup.service', 'deployment/damla-backup.sh', 'deployment/damla-backup.timer',
   'deployment/damla-watch.service', 'deployment/damla-watch.sh', 'deployment/damla-watch.timer',
 ]
@@ -22,10 +22,12 @@ const siteFiles = [
   'vendor/stellar-sdk.LICENSE', 'vendor/stellar-sdk.min.js',
 ]
 const evidenceFiles = [
+  'README.md', 'SECURITY.md', 'deployment/RELEASE-month-two.md',
   'docs/MONTH-TWO-IMPLEMENTATION.md', 'docs/PROOF-asset-testnet.md',
+  'docs/PROOF-api-asset-testnet.md', 'docs/proof-api-asset-testnet.json',
   'docs/proof-asset-testnet.json', 'docs/month-two-asset-preview.jpg',
   'docs/month-two-asset-mobile.jpg', 'docs/month-two-plans-screen.jpg',
-  'docs/month-two-plans-mobile.jpg',
+  'docs/month-two-plans-mobile.jpg', 'docs/month-two-live-plan.jpg',
 ]
 const sha = (data) => createHash('sha256').update(data).digest('hex')
 
@@ -91,10 +93,11 @@ async function main() {
   await mkdir(join(out, 'evidence'))
   for (const path of evidenceFiles) {
     const data = await safeRead(path)
-    const name = `evidence/${path.split('/').at(-1)}`
+    const name = `evidence/${path}`
+    await mkdir(dirname(join(out, name)), { recursive: true })
     await writeFile(join(out, name), data, { flag: 'wx' }); files[name] = sha(data)
   }
-  const runbook = await safeRead('deployment/RELEASE-month-two.md')
+  const runbook = Buffer.from('# Damla release package\n\nDeployment instructions and verified status: [release procedure](evidence/deployment/RELEASE-month-two.md).\n\n- `api.tar.gz`: allowlisted API source, package lock and service files.\n- `site/`: public frontend for the existing Vercel project.\n- `evidence/`: source-relative documentation, testnet transaction evidence and screenshots.\n- `SHA256-MANIFEST.json`: hashes for every included payload and evidence file.\n\nThe replacement server currently runs testnet only. This package contains no production database, environment secret or mainnet treasury. Real Freighter acceptance remains outstanding.\n')
   await writeFile(join(out, 'RELEASE.md'), runbook, { flag: 'wx' }); files['RELEASE.md'] = sha(runbook)
   const manifest = { format: 'damla-release-sha256-v1', files: Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b, 'en'))) }
   await writeFile(join(out, 'SHA256-MANIFEST.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' })
