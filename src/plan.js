@@ -22,9 +22,11 @@
  * (`burnChannel`). After that nothing can ever be built from C again.
  */
 import { randomBytes, createHash } from 'node:crypto'
-import { Account, Asset, Keypair, Operation, StrKey, Transaction, TransactionBuilder, xdr } from '@stellar/stellar-sdk'
+import { Account, Keypair, Operation, StrKey, Transaction, TransactionBuilder, xdr } from '@stellar/stellar-sdk'
 import { LIMITS, NETWORKS, UNITS } from './config.js'
-import { friendbot, fundFromTreasury, loadAccountOrNull, quoteStrictSend, resultCodes, server, treasuryPublic, usdcAsset } from './horizon.js'
+import { friendbot, fundFromTreasury, loadAccountOrNull, quotePurchase, resultCodes, server, treasuryPublic, usdcAsset } from './horizon.js'
+
+import { amountUnits, assetId, parseAsset, sdkAsset, storedAsset, storedPath, requireReceivable } from './assets.js'
 
 export class PlanError extends Error {
   constructor(message, status = 400) { super(message); this.status = status }
@@ -73,12 +75,14 @@ export function validateParams(p, now = Math.floor(Date.now() / 1000)) {
     if (start > now + LIMITS.maxStartDelaySeconds) throw new PlanError('the first purchase can be at most 60 days out')
     t0 = Math.max(t0, start)
   }
-  return { net, every, unit: p.unit, periodSeconds, label: periodLabel(every, p.unit), amount: String(p.amount), count, ceiling, t0 }
+  const destinationAsset = parseAsset(p.destinationAsset)
+  if (assetId(destinationAsset) === assetId(net.usdc)) throw new PlanError('choose an asset different from the USDC payment asset')
+  return { destinationAsset, net, every, unit: p.unit, periodSeconds, label: periodLabel(every, p.unit), amount: String(p.amount), count, ceiling, t0 }
 }
 
-/** XLM floor: the quote at signing, divided by (1 + ceiling%). 7 decimals, rounded down. */
+/** Destination amount floor: the quote at signing, divided by (1 + ceiling%). 7 decimals, rounded down. */
 export function floorFromQuote(quoteXlm, ceilingPct) {
-  const q = BigInt(Math.round(Number(quoteXlm) * 1e7)) // stroops
+  const q = amountUnits(quoteXlm)
   const floor = (q * 100n) / BigInt(100 + ceilingPct)
   return stroopsToAmount(floor)
 }
@@ -105,7 +109,7 @@ export function schedule({ t0, periodSeconds, count }) {
 }
 
 /** Build (unsigned) transactions for a plan. Pure: no network access. */
-export function buildTransactions({ net, user, channelPub, startSeq, amount, destMin, t0, periodSeconds, count, mode = 'individual' }) {
+export function buildTransactions({ net, user, channelPub, startSeq, amount, destMin, t0, periodSeconds, count, mode = 'individual', destinationAsset = 'native', path = [] }) {
   const { windows, mergeMinTime } = schedule({ t0, periodSeconds, count })
   const usdc = usdcAsset(net)
   const S0 = BigInt(startSeq)
@@ -119,9 +123,9 @@ export function buildTransactions({ net, user, channelPub, startSeq, amount, des
         sendAsset: usdc,
         sendAmount: amount,
         destination: user,
-        destAsset: Asset.native(),
+        destAsset: sdkAsset(destinationAsset),
         destMin,
-        path: [],
+        path: path.map(sdkAsset),
       }))
     if (w.minSeqAge > 0) b.setMinAccountSequenceAge(BigInt(w.minSeqAge))
     const tx = b.build()
@@ -175,7 +179,7 @@ export function hashToken(t) { return createHash('sha256').update(t).digest('hex
  * channel-sign every transaction, persist. Returns what the browser needs.
  */
 export async function createDraft(db, params, now = Math.floor(Date.now() / 1000), beforeFunding = null) {
-  const { net, every, unit, periodSeconds, label, amount, count, ceiling, t0 } = validateParams(params, now)
+  const { destinationAsset, net, every, unit, periodSeconds, label, amount, count, ceiling, t0 } = validateParams(params, now)
   const clientId = params.draftId
   const clientToken = params.cancelToken
   if ((clientId != null || clientToken != null) &&
@@ -206,10 +210,15 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
   }
   const trust = userAcct.balances.find((b) => b.asset_code === net.usdc.code && b.asset_issuer === net.usdc.issuer)
   if (!trust) throw new PlanError('user account has no USDC trustline')
-  if (Number(trust.balance) < Number(amount)) throw new PlanError(`user holds ${trust.balance} USDC, the first purchase needs ${amount}`)
-  const quote = await quoteStrictSend(net, amount)
-  if (!quote) throw new PlanError('no direct XLM/USDC market for this amount right now', 503)
+  if (trust.is_authorized === false) throw new PlanError('USDC trustline is not authorized')
+  if (amountUnits(trust.balance) - amountUnits(trust.selling_liabilities || '0') < amountUnits(amount)) throw new PlanError(`user holds ${trust.balance} USDC, the first purchase needs ${amount}`)
+  if (destinationAsset.issuer && !await loadAccountOrNull(net, destinationAsset.issuer)) throw new PlanError('selected asset issuer does not exist on this network')
+  const route = await quotePurchase(net, amount, destinationAsset, params.destinationAsset == null ? [] : null)
+  if (!route) throw new PlanError('no viable USDC purchase path for the selected asset and amount', 503)
+  const quote = route.amount
   const destMin = floorFromQuote(quote, ceiling)
+  if (amountUnits(destMin) <= 0n) throw new PlanError('purchase floor rounds to zero; choose a larger amount')
+  requireReceivable(userAcct, destinationAsset, quote)
 
   // A pilot address is public information, not proof of wallet ownership.
   // Keep unsigned mainnet exposure to one treasury-funded channel.
@@ -232,7 +241,7 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
   // failed build after funding must not strand an account whose key lived only
   // in this request's memory.
   ins.run(id, net.key, user, channel.publicKey(), channel.secret(), hashToken(cancelToken), amount, `${every} ${unit}`, periodSeconds, count, ceiling, quote, '', t0, now)
-  db.prepare('UPDATE plans SET mode = ? WHERE id = ?').run(mode, id)
+  db.prepare('UPDATE plans SET mode = ?, destination_code = ?, destination_issuer = ?, purchase_path = ? WHERE id = ?').run(mode, destinationAsset.code, destinationAsset.issuer, JSON.stringify(route.path), id)
   let funded = false
   let inTransaction = false
   try {
@@ -243,7 +252,7 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
     const chAcct = await server(net).loadAccount(channel.publicKey())
     const startSeq = chAcct.sequenceNumber()
     const built = buildTransactions({
-      net, user, channelPub: channel.publicKey(), startSeq, amount, destMin, t0, periodSeconds, count, mode,
+      net, user, channelPub: channel.publicKey(), startSeq, amount, destMin, t0, periodSeconds, count, mode, destinationAsset, path: route.path,
     })
     const all = built.merge ? [...built.txs, built.merge] : built.txs
     for (const t of all) t.tx.sign(channel)
@@ -262,7 +271,7 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
     return {
       id, cancelToken, network: net.key, user, channel: channel.publicKey(),
       amount, period: `${every} ${unit}`, periodLabel: label, periodSeconds, count, ceiling,
-      quoteXlm: quote, destMin, t0, startSeq,
+      destinationAsset, path: route.path, quoteAmount: quote, quoteXlm: destinationAsset.issuer ? null : quote, destMin, t0, startSeq,
       mode, authorization: setup ? { xdr: setup.tx.toXDR(), hash: setup.hash, expiresAt: setup.expiresAt, reserveXlm } : null,
       txs: built.txs.map((t) => ({ idx: t.idx, hash: t.hash, seq: t.seq, minTime: t.minTime, maxTime: t.maxTime, minSeqAge: t.minSeqAge, xdr: t.tx.toXDR() })),
       cleanup: mode === 'single' ? { hash: built.merge.hash, xdr: built.merge.tx.toXDR() } : null,
@@ -367,7 +376,7 @@ function labelFromStored(period) {
   return { minute: 'every minute', daily: 'every day', weekly: 'every week', monthly: 'every 30 days' }[period] || period
 }
 
-export function publicPlan(db, planId) {
+export function publicPlan(db, planId, now = Math.floor(Date.now() / 1000)) {
   const plan = db.prepare('SELECT * FROM plans WHERE id = ?').get(planId)
   if (!plan) return null
   const txs = db.prepare('SELECT * FROM txs WHERE plan_id = ? ORDER BY idx').all(planId)
@@ -380,6 +389,7 @@ export function publicPlan(db, planId) {
     channel: plan.channel,
     channelKeyDestroyed: plan.channel_secret === null,
     mode: plan.mode,
+    nextPurchaseAt: nextPurchaseTime(plan, txs, now),
     authorizationHash: plan.mode === 'single' ? plan.setup_hash : null,
     amount: plan.amount,
     period: plan.period,
@@ -387,7 +397,10 @@ export function publicPlan(db, planId) {
     periodSeconds: plan.period_seconds,
     count: plan.count,
     ceiling: plan.ceiling,
-    quoteXlm: plan.quote_xlm,
+    destinationAsset: storedAsset(plan),
+    path: storedPath(plan),
+    quoteAmount: plan.quote_xlm,
+    quoteXlm: plan.destination_issuer ? null : plan.quote_xlm,
     startSeq: plan.start_seq,
     t0: plan.t0,
     status: plan.status,
@@ -398,7 +411,7 @@ export function publicPlan(db, planId) {
     txs: txs.map((t) => ({
       idx: t.idx, kind: t.kind, hash: t.hash, seq: t.seq, minTime: t.min_time, maxTime: t.max_time, minSeqAge: t.min_seq_age,
       destMin: t.dest_min, signed: Boolean(t.signed), status: t.status, note: t.note, resultCode: t.result_code,
-      ledger: t.ledger, receivedXlm: t.received_xlm, executedAt: t.executed_at, attempts: t.attempts,
+      ledger: t.ledger, receivedAmount: t.received_xlm, receivedXlm: plan.destination_issuer ? null : t.received_xlm, executedAt: t.executed_at, attempts: t.attempts,
     })),
   }
 }
@@ -414,6 +427,8 @@ export function exportPlan(db, planId, token) {
   const net = NETWORKS[plan.network]
   return {
     damla: 'plan-export-v1',
+    destinationAsset: storedAsset(plan),
+    path: storedPath(plan),
     network: plan.network,
     networkPassphrase: net.passphrase,
     horizon: net.horizon,
@@ -448,7 +463,7 @@ export function cancelPlan(db, planId, token, { isSubmitting = () => false, unsi
   return publicPlan(db, planId)
 }
 
-/** Parse the XLM the user received from a successful path payment result. */
+/** Parse the destination amount the user received from a successful path payment result. */
 export function receivedXlm(resultXdrB64) {
   try {
     const r = xdr.TransactionResult.fromXDR(resultXdrB64, 'base64')
@@ -466,3 +481,29 @@ export function receivedXlm(resultXdrB64) {
 }
 
 export { NETWORKS }
+
+/** Next scheduled/check time is an estimate and must fit a signed purchase window. */
+export function nextPurchaseTime(plan, txs, now = Math.floor(Date.now() / 1000)) {
+  if (plan.status !== 'active') return null
+  const buys = txs.filter(t => t.kind === 'buy')
+  const last = buys.reduce((latest, t) => Math.max(latest, t.executed_at || 0), 0)
+  for (const tx of buys) {
+    if (tx.status !== 'pending') continue
+    const due = Math.max(tx.min_time, now, Number(plan.next_check_at || 0), last ? last + tx.min_seq_age : 0)
+    if (due <= tx.max_time) return due
+  }
+  return null
+}
+
+/** Discover only wallet-approved plans, never unapproved intents named by third parties. */
+export function listPlans(db, user, network, { limit = 20, offset = 0, now = Math.floor(Date.now() / 1000) } = {}) {
+  const ids = db.prepare('SELECT id FROM plans WHERE user = ? AND network = ? AND finalized_at IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?').all(user, network, limit, offset)
+  const total = db.prepare('SELECT COUNT(*) AS n FROM plans WHERE user = ? AND network = ? AND finalized_at IS NOT NULL').get(user, network).n
+  return { total, limit, offset, plans: ids.map(({ id }) => {
+    const p = publicPlan(db, id, now)
+    const buys = p.txs.filter(t => t.kind === 'buy')
+    return { ...p, completedCount: buys.filter(t => t.status === 'success').length,
+      skippedCount: buys.filter(t => ['expired', 'superseded'].includes(t.status)).length,
+      failedCount: buys.filter(t => t.status === 'failed').length }
+  }) }
+}

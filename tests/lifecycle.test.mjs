@@ -284,3 +284,117 @@ test('stop reports an in-flight purchase instead of claiming it was cancelled', 
     assert.equal(cancelPlan(db, id, token, { isSubmitting: trigger.isSubmitting }).status, 'cancelled')
   } finally { mock.restore(); db.close() }
 })
+
+function cleanupFixture(db, user, channel, t0) {
+  const built = buildTransactions({ net, user: user.publicKey(), channelPub: channel.publicKey(), startSeq: '4096',
+    amount: '5', destMin: '1', t0, periodSeconds: 60, count: 2, mode: 'single' })
+  const id = newPlanId(), token = newCancelToken()
+  db.prepare(`INSERT INTO plans (id, network, user, channel, cancel_hash, amount, period, period_seconds,
+    count, ceiling, quote_xlm, start_seq, t0, status, created_at, mode)
+    VALUES (?, 'testnet', ?, ?, ?, '5', '1 minutes', 60, 2, 25, '5', '4096', ?, 'active', ?, 'single')`)
+    .run(id, user.publicKey(), channel.publicKey(), hashToken(token), t0, t0 - 60)
+  const insert = db.prepare(`INSERT INTO txs (plan_id, idx, kind, hash, seq, min_time, max_time, min_seq_age,
+    dest_min, xdr, signed, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending')`)
+  for (const tx of [...built.txs, built.merge]) {
+    insert.run(id, tx.idx, tx.kind, tx.hash, tx.seq, tx.minTime, tx.maxTime, tx.minSeqAge, tx.kind === 'buy' ? '1' : null, tx.tx.toXDR())
+  }
+  return { id, token, ...built }
+}
+
+test('cleanup retries use backoff on both completed and cancelled plans, and reports terminal failure', async () => {
+  const user = Keypair.random(), channel = Keypair.random(), mock = mockedNetwork(user)
+  const db = openDb(':memory:'), t0 = 2_000_000_000
+  try {
+    for (const status of ['completed', 'cancelled']) {
+      const { id } = cleanupFixture(db, user, channel, t0)
+      db.prepare('UPDATE plans SET status = ? WHERE id = ?').run(status, id)
+      db.prepare("UPDATE txs SET status = 'cancelled' WHERE plan_id = ? AND kind = 'buy'").run(id)
+      let clock = t0, attempts = 0
+      globalThis.fetch = async () => new Response('missing', { status: 404 })
+      mock.horizon.submitTransaction = async () => {
+        if (++attempts === 1) throw Error('temporary connection failure')
+        throw Object.assign(Error('ledger rejected cleanup'), { response: { data: { extras: { result_codes: {
+          transaction: 'tx_failed', operations: ['op_bad_auth'] } } } } })
+      }
+      const trigger = createTrigger(db, { log: () => {}, now: () => clock })
+      const tick = () => trigger.tickPlan(db.prepare('SELECT * FROM plans WHERE id = ?').get(id))
+      await tick()
+      assert.equal(db.prepare('SELECT next_check_at FROM plans WHERE id = ?').get(id).next_check_at, t0 + 30)
+      clock += 5
+      await tick()
+      assert.equal(attempts, 1)
+      clock += 25
+      await tick()
+      const plan = db.prepare('SELECT status, note FROM plans WHERE id = ?').get(id)
+      assert.equal(plan.status, status)
+      assert.match(plan.note, /Cleanup failed on-chain/)
+      assert.equal(db.prepare("SELECT status FROM txs WHERE plan_id = ? AND kind = 'merge'").get(id).status, 'failed')
+    }
+  } finally { mock.restore(); db.close() }
+})
+
+test('cancellation during quote retains a previous ambiguous purchase until its hash is indexed or grace expires', async () => {
+  const user = Keypair.random(), channel = Keypair.random(), mock = mockedNetwork(user)
+  const db = openDb(':memory:'), t0 = 2_000_000_000
+  try {
+    for (const landed of [true, false]) {
+      const draft = cleanupFixture(db, user, channel, t0)
+      db.prepare("UPDATE txs SET attempts = 1 WHERE plan_id = ? AND idx = 1").run(draft.id)
+      let clock = t0 + 7, indexed = false
+      const submissions = []
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('/paths/strict-send')) {
+          cancelPlan(db, draft.id, draft.token)
+          return Response.json({ _embedded: { records: [{ path: [], destination_amount: '5.0000000' }] } })
+        }
+        assert.ok(String(url).endsWith(draft.txs[0].hash))
+        return indexed && landed ? Response.json({ successful: true, ledger: 123 }) : new Response('missing', { status: 404 })
+      }
+      mock.horizon.submitTransaction = async tx => {
+        submissions.push(Buffer.from(tx.hash()).toString('hex'))
+        return { hash: draft.merge.hash, ledger: 456 }
+      }
+      const trigger = createTrigger(db, { now: () => clock, log: () => {} })
+      const tick = () => trigger.tickPlan(db.prepare('SELECT * FROM plans WHERE id = ?').get(draft.id))
+      await tick()
+      assert.deepEqual(submissions, [draft.merge.hash])
+      const status = () => db.prepare('SELECT status FROM txs WHERE plan_id = ? AND idx = 1').get(draft.id).status
+      assert.equal(status(), 'pending')
+      indexed = true
+      clock += 121
+      await tick()
+      assert.equal(status(), landed ? 'success' : 'cancelled')
+      assert.deepEqual(submissions, [draft.merge.hash])
+    }
+  } finally { mock.restore(); db.close() }
+})
+
+test('an age-eligible purchase has a chance inside the final seconds of its signed window', async () => {
+  const user = Keypair.random(), channel = Keypair.random(), mock = mockedNetwork(user)
+  const db = openDb(':memory:'), t0 = 2_000_000_000
+  try {
+    const draft = cleanupFixture(db, user, channel, t0)
+    const second = draft.txs[1], earliest = second.maxTime - 3
+    db.prepare("UPDATE txs SET status = 'success' WHERE plan_id = ? AND idx = 1").run(draft.id)
+    const load = mock.horizon.loadAccount
+    mock.horizon.loadAccount = async address => {
+      if (address !== channel.publicKey()) return load(address)
+      const account = new Account(address, draft.txs[0].seq)
+      account.sequence_time = earliest - second.minSeqAge
+      return account
+    }
+    const submissions = []
+    mock.horizon.submitTransaction = async tx => {
+      submissions.push(Buffer.from(tx.hash()).toString('hex'))
+      return { hash: submissions.at(-1), ledger: 1 }
+    }
+    let clock = earliest - 1
+    const trigger = createTrigger(db, { now: () => clock, log: () => {} })
+    await trigger.tick()
+    assert.deepEqual(submissions, [])
+    assert.equal(db.prepare('SELECT next_check_at FROM plans WHERE id = ?').get(draft.id).next_check_at, earliest)
+    clock = earliest
+    await trigger.tick()
+    assert.equal(submissions[0], second.hash)
+  } finally { mock.restore(); db.close() }
+})

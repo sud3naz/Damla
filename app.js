@@ -4,7 +4,7 @@
   var L = window.damlaI18n;
   var T = function (key, vars) { return L.t(key, vars); };
   var API = W.apiBase;
-  var state = { ceiling: 25, account: null, busy: false, quote: null, enabled: null, mainnetPilot: false, signing: 0 };
+  var state = { ceiling: 25, account: null, busy: false, enabled: null, mainnetPilot: false, signing: 0, assetPreview: null };
   var UNIT_S = { minutes: 60, hours: 3600, days: 86400, weeks: 7 * 86400 };
   var MIN_PERIOD = { testnet: 60, mainnet: 3600 };
   var MAX_PERIOD = 90 * 86400;
@@ -13,19 +13,39 @@
   var PLANS_KEY = 'damla-plans';
   var PENDING_KEY = 'damla-pending-authorization';
   var UNSIGNED_KEY = 'damla-unsigned-draft';
+  var memory = Object.create(null);
 
   function savedPlans() { try { return JSON.parse(localStorage.getItem(PLANS_KEY) || '[]'); } catch (e) { return []; } }
   function savePlan(p) {
     var all = savedPlans().filter(function (x) { return x.id !== p.id; });
     all.unshift(p);
-    try { localStorage.setItem(PLANS_KEY, JSON.stringify(all.slice(0, 50))); } catch (e) {}
+    try { localStorage.setItem(PLANS_KEY, JSON.stringify(all.slice(0, 50))); return true; } catch (e) { return false; }
   }
-  function pendingAuthorization() { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || 'null'); } catch (e) { return null; } }
-  function savePending(p) { try { localStorage.setItem(PENDING_KEY, JSON.stringify(p)); } catch (e) {} }
-  function clearPending() { try { localStorage.removeItem(PENDING_KEY); } catch (e) {} }
-  function unsignedDraft() { try { return JSON.parse(localStorage.getItem(UNSIGNED_KEY) || 'null'); } catch (e) { return null; } }
-  function saveUnsignedDraft(p) { try { localStorage.setItem(UNSIGNED_KEY, JSON.stringify(p)); return true; } catch (e) { return false; } }
-  function clearUnsignedDraft() { try { localStorage.removeItem(UNSIGNED_KEY); } catch (e) {} }
+  function scopedKey(key, user, network) { return key + ':' + network + ':' + user; }
+  function readRecord(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
+  function readScoped(key, user, network) {
+    if (!user) return null;
+    var scoped = scopedKey(key, user, network);
+    var record = memory[scoped] || readRecord(scoped) || readRecord(key);
+    return record && record.user === user && record.network === network ? record : null;
+  }
+  function saveScoped(key, record) {
+    var scoped = scopedKey(key, record.user, record.network);
+    try { localStorage.setItem(scoped, JSON.stringify(record)); return true; }
+    catch (e) {
+      if (key === PENDING_KEY) memory[scoped] = record;
+      return false;
+    }
+  }
+  function clearScoped(key, record) {
+    var scoped = scopedKey(key, record.user, record.network);
+    if (memory[scoped] && memory[scoped].id === record.id) delete memory[scoped];
+    [scoped, key].forEach(function (name) {
+      var stored = readRecord(name);
+      if (stored && stored.id === record.id && stored.user === record.user && stored.network === record.network)
+        try { localStorage.removeItem(name); } catch (e) {}
+    });
+  }
   function randomHex(bytes) {
     var data = new Uint8Array(bytes);
     window.crypto.getRandomValues(data);
@@ -33,33 +53,75 @@
   }
 
   async function cancelUnsignedDraft(p) {
-    if (!p || !/^[a-f0-9]{32}$/.test(p.id) || !p.cancelToken) { clearUnsignedDraft(); return; }
+    if (!p) return;
+    if (!/^[a-f0-9]{32}$/.test(p.id) || !p.cancelToken) { clearScoped(UNSIGNED_KEY, p); return; }
     var url = API + '/api/plans/' + p.id;
     var statusResponse = await fetch(url);
     var status = await statusResponse.json();
-    if (statusResponse.status === 404) { clearUnsignedDraft(); return; }
+    if (statusResponse.status === 404) { clearScoped(UNSIGNED_KEY, p); return; }
     if (!statusResponse.ok) throw new Error(status.error || 'Could not check the previous draft');
-    if (status.status === 'building' || status.status === 'funding') throw new Error(T('dyn.action.pending'));
-    if (['draft', 'funding', 'cleanup'].indexOf(status.status) < 0) { clearUnsignedDraft(); return; }
+    if (status.finalizedAt) { finishAuthorization(status, p); return true; }
+    if (['building', 'funding', 'authorizing'].indexOf(status.status) >= 0) throw new Error(T('dyn.action.pending'));
+    if (['draft', 'cleanup'].indexOf(status.status) < 0) { clearScoped(UNSIGNED_KEY, p); return; }
     var response = await fetch(url + '/cancel', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: p.cancelToken, unsignedOnly: true })
     });
     var result = await response.json();
     if (!response.ok || result.status !== 'abandoned') throw new Error(result.error || 'Draft cleanup is still pending; retry shortly');
-    clearUnsignedDraft();
+    clearScoped(UNSIGNED_KEY, p);
   }
 
   async function activateAuthorization(p) {
+    if (!/^[a-f0-9]{32}$/.test(p.id)) { clearScoped(PENDING_KEY, p); throw new Error(T('dyn.action.badresponse')); }
     var response = await fetch(API + '/api/plans/' + p.id + '/authorize', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ signedXdr: p.signedXdr })
     });
     var plan = await response.json();
-    if (plan.error) throw new Error(plan.error);
-    savePlan({ id: plan.id, network: plan.network, user: plan.user, cancelToken: p.cancelToken, createdAt: plan.createdAt });
-    clearPending();
-    location.href = 'plan.html?id=' + plan.id;
+    if (!response.ok || plan.error) {
+      if (response.status === 404) clearScoped(PENDING_KEY, p);
+      else if (response.status === 400) {
+        var current = await fetch(API + '/api/plans/' + p.id).then(function (r) { return r.json(); }).catch(function () { return null; });
+        if (current && !current.finalizedAt && ['cleanup', 'abandoned'].indexOf(current.status) >= 0) clearScoped(PENDING_KEY, p);
+      }
+      throw new Error(plan.error || T('dyn.api.unavailable'));
+    }
+    finishAuthorization(plan, p);
   }
 
+  function finishAuthorization(plan, p) {
+    if (plan.id !== p.id || plan.network !== p.network || plan.user !== p.user || !plan.finalizedAt) throw new Error(T('dyn.action.badresponse'));
+    if (!savePlan({ id: plan.id, network: plan.network, user: plan.user, cancelToken: p.cancelToken, createdAt: plan.createdAt }))
+      throw new Error(T('dyn.action.storage'));
+    clearScoped(PENDING_KEY, p);
+    clearScoped(UNSIGNED_KEY, p);
+    if (W.address === p.user && W.network === p.network) location.href = 'plan.html?id=' + plan.id;
+    else setNote(T('dyn.action.done'));
+  }
+
+  function destinationAsset() {
+    if ($('asset-choice').value === 'native') return { code: 'XLM', issuer: null };
+    var parts = $('asset-identity').value.trim().split(':');
+    if (parts.length !== 2 || !/^[a-zA-Z0-9]{1,12}$/.test(parts[0]) || !window.StellarSdk.StrKey.isValidEd25519PublicKey(parts[1] || '')) throw new Error(T('asset.invalid'));
+    return { code: parts[0], issuer: parts[1] };
+  }
+  function targetCode() { try { return destinationAsset().code; } catch (e) { return '?'; } }
+  function assetKey(a) { return a.issuer ? a.code + ':' + a.issuer : 'native'; }
+  function invalidateAsset() { quoteKey = null; state.assetPreview = null; ++quoteVersion; clearTimeout(quoteTimer); }
+  function previewAsset(r) {
+    var box = $('asset-preview');
+    if (!r) { box.textContent = T('asset.checking'); return; }
+    var asset = r.destinationAsset;
+    box.innerHTML = asset ? '<b>' + esc(asset.code) + '</b><div class="mono asset-issuer">' + esc(asset.issuer || T('asset.native')) + '</div>' : '';
+    var reason = r.reason || (!r.issuerExists ? 'issuer_missing' : 'no_path');
+    if (r.error) box.textContent = r.error;
+    else {
+      if (r.quoteAmount) {
+        var route = ['USDC'].concat((r.path || []).map(function (a) { return a.code; }), [asset.code]);
+        box.innerHTML += '<p>' + esc(T('asset.estimate', { amount: r.quoteAmount, code: asset.code })) + '</p><p>' + esc(T('asset.route')) + ': ' + esc(route.join(' → ')) + '</p>';
+      }
+      box.innerHTML += '<p class="' + (r.eligible ? 'ok' : 'warn') + '">' + esc(r.eligible ? T('asset.ready') : T('asset.reason.' + reason)) + '</p>';
+    }
+  }
   function amount() { return Number($('amount').value) || 0; }
   function every() { return Math.max(0, Math.floor(Number($('every').value) || 0)); }
   function unit() { return $('unit').value; }
@@ -83,6 +145,7 @@
   }
   function problem() {
     var P = periodS(), n = count(), amt = amount();
+    try { destinationAsset(); } catch (e) { return e.message; }
     if (!amt || amt < 1) return T('dyn.amount.min');
     if (W.network === 'mainnet' && state.mainnetPilot && amt > 1) return T('dyn.amount.pilot');
     if (!every()) return T('dyn.cadence.integer');
@@ -115,18 +178,11 @@
     $('count-hint').classList.toggle('err', countError);
     $('count').setAttribute('aria-invalid', String(countError));
     var ceilingExplain = $('ceiling-explain');
-    if (ceilingExplain) ceilingExplain.textContent = T('app.ceiling.hint', { percent: state.ceiling });
-    renderNetwork();
+    if (ceilingExplain) ceilingExplain.textContent = T('asset.ceiling.hint', { percent: state.ceiling, code: targetCode() });
     renderPreview();
-    var pilotAmountError = W.network === 'mainnet' && state.mainnetPilot && amt > 1;
-    if (pilotAmountError) $('quote').textContent = T('dyn.amount.pilot');
-    else if (state.quote) {
-      $('quote').textContent = T('dyn.quote', {
-        xlm: Number(state.quote).toFixed(2),
-        floor: (Number(state.quote) / (1 + state.ceiling / 100)).toFixed(2)
-      });
-    } else $('quote').textContent = '';
-    if (!pilotAmountError) updateQuote();
+    updateQuote();
+    renderQuote();
+    renderNetwork();
   }
 
   function pilotDefaults() {
@@ -145,15 +201,19 @@
   function renderNetwork() {
     var b = $('net-banner');
     if (!b) return;
+    var sign = $('sign');
+    var pending = readScoped(PENDING_KEY, W.address, W.network);
+    sign.removeAttribute('data-i18n');
+    sign.textContent = T(pending ? 'asset.resume' : 'app.sign');
     if (netEnabled()) {
       b.hidden = !(W.network === 'mainnet' && state.mainnetPilot);
       if (!b.hidden) b.textContent = T('app.net.pilot');
-      $('sign').disabled = Boolean(problem()) || state.busy;
+      sign.disabled = state.busy || (!pending && (Boolean(problem()) || !state.assetPreview || !state.assetPreview.eligible));
       return;
     }
     b.hidden = false;
     b.textContent = T('app.net.closed');
-    $('sign').disabled = true;
+    sign.disabled = state.busy || !pending;
     var mainnetButton = document.querySelector('#net-switch [data-net="mainnet"]');
     if (mainnetButton) mainnetButton.title = T('app.net.closed');
   }
@@ -173,7 +233,7 @@
     pv.innerHTML = [
       '<li class="' + (connected ? 'done' : '') + '"><span class="k">1</span><div>' + esc(T('dyn.preview.connect')) + '</div></li>',
       '<li><span class="k">2</span><div>' + esc(T('dyn.preview.approve', { count: n })) + '<br>' + esc(T('dyn.preview.reserve', { reserve: ((n + 1) * 0.5).toFixed(1) })) + '</div></li>',
-      '<li><span class="k">3</span><div>' + esc(T('dyn.preview.run')) + '</div></li>'
+      '<li><span class="k">3</span><div>' + esc(T('asset.run', { code: targetCode() })) + '</div></li>'
     ].join('');
     var t0 = firstTs();
     var rows = [];
@@ -215,37 +275,53 @@
 
   var quoteTimer = null;
   var quoteVersion = 0;
+  var quoteKey = null;
+  function renderQuote() {
+    var amt = amount(), r = state.assetPreview;
+    try { destinationAsset(); previewAsset(r); } catch (e) { $('asset-preview').textContent = e.message; }
+    var error = amt < 1 ? T('dyn.amount.min') : W.network === 'mainnet' && state.mainnetPilot && amt > 1 ? T('dyn.amount.pilot') : '';
+    if (error) $('asset-preview').textContent = error;
+    $('quote').textContent = error || (r && r.quoteAmount && r.floorAmount ? T('asset.quote', {
+      amount: r.quoteAmount, code: r.destinationAsset.code, floor: r.floorAmount
+    }) : '');
+  }
+
   function updateQuote() {
+    var destination, amt = amount(), network = W.network, address = W.address, ceiling = state.ceiling;
+    try { destination = destinationAsset(); } catch (e) { invalidateAsset(); return; }
+    if (amt < 1 || (network === 'mainnet' && state.mainnetPilot && amt > 1)) { invalidateAsset(); return; }
+    var asset = assetKey(destination);
+    var key = JSON.stringify([network, address, amt, asset, ceiling]);
+    if (key === quoteKey) return;
+    quoteKey = key;
+    state.assetPreview = null;
     clearTimeout(quoteTimer);
     var version = ++quoteVersion;
     quoteTimer = setTimeout(async function () {
-      var amt = amount();
-      if (!amt) return;
       try {
-        var r = await fetch(API + '/api/quote?network=' + W.network + '&amount=' + amt).then(function (x) { return x.json(); });
+        var response = await fetch(API + '/api/quote?network=' + network + '&amount=' + amt + '&asset=' + encodeURIComponent(asset) + '&ceiling=' + ceiling + (address ? '&address=' + address : ''));
+        var r = await response.json();
+        if (version !== quoteVersion || network !== W.network || address !== W.address) return;
+        state.assetPreview = response.ok ? r : { error: r.error || T('dyn.api.unavailable') };
+      } catch (e) {
         if (version !== quoteVersion) return;
-        state.quote = r.xlm;
-        renderPreview();
-        if (r.xlm) {
-          var floor = Number(r.xlm) / (1 + state.ceiling / 100);
-          $('quote').textContent = T('dyn.quote', { xlm: Number(r.xlm).toFixed(2), floor: floor.toFixed(2) });
-        } else if (r.error) {
-          $('quote').textContent = netEnabled() ? T('dyn.quote.unavailable') : '';
-        } else {
-          $('quote').textContent = T('dyn.quote.none');
-        }
-      } catch (e) { if (version === quoteVersion) $('quote').textContent = T('dyn.api.unavailable'); }
+        state.assetPreview = { error: T('dyn.api.unavailable') };
+      }
+      renderQuote();
+      renderNetwork();
     }, 250);
   }
 
+  var accountVersion = 0;
   async function loadAccount() {
+    var version = ++accountVersion;
     if (!W.address) { state.account = null; renderAccount(); return; }
     var address = W.address, network = W.network;
     var account;
     try {
       account = await fetch(API + '/api/account?network=' + network + '&address=' + address).then(function (x) { return x.json(); });
     } catch (e) { account = { error: true }; }
-    if (address !== W.address || network !== W.network) return;
+    if (version !== accountVersion || address !== W.address || network !== W.network) return;
     state.account = account;
     renderAccount();
   }
@@ -271,23 +347,29 @@
   }
 
   async function helper(kind) {
+    var user = W.address, network = W.network;
     setNote(T('dyn.action.preparing'));
     try {
       await loadAccount();
+      if (W.address !== user || W.network !== network) throw new Error(T('asset.walletchanged'));
       if (!state.account || state.account.error) throw new Error(T('dyn.account.unavailable'));
       if (kind === 'test-usdc' && Number(state.account.usdc) >= amount()) {
         setNote(T('dyn.account.enough'));
         return;
       }
-      var r = await fetch(API + '/api/helper/' + kind + '?network=' + W.network + '&address=' + W.address).then(function (x) { return x.json(); });
+      var r = await fetch(API + '/api/helper/' + kind + '?network=' + network + '&address=' + user).then(function (x) { return x.json(); });
       if (r.error) throw new Error(r.error);
-      var s = await W.api.signTransaction(r.xdr, { networkPassphrase: r.networkPassphrase, address: W.address });
-      if (s.error) throw new Error(s.error.message || T('dyn.sign.declined'));
+      await checkFreighterNetwork(user, network);
+      if (r.networkPassphrase !== W.passphrase(network)) throw new Error(T('dyn.action.badresponse'));
+      var s = await W.api.signTransaction(r.xdr, { networkPassphrase: r.networkPassphrase, address: user });
+      if (s.error || !s.signedTxXdr) throw new Error(s.error ? (s.error.message || T('dyn.sign.declined')) : T('dyn.sign.noresponse'));
+      if (s.signerAddress && s.signerAddress !== user) throw new Error(T('asset.walletchanged'));
       setNote(T('dyn.action.submitting'));
-      var sub = await fetch(API + '/api/helper/submit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ network: W.network, xdr: s.signedTxXdr }) }).then(function (x) { return x.json(); });
+      var sub = await fetch(API + '/api/helper/submit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ network: network, xdr: s.signedTxXdr }) }).then(function (x) { return x.json(); });
       if (sub.error) throw new Error(sub.error + ' ' + (sub.tx || '') + ' ' + (sub.ops || []).join(','));
       setNote(T('dyn.action.done'));
       await loadAccount();
+      invalidateAsset(); refresh();
     } catch (e) { setNote(e.message || String(e), true); }
   }
 
@@ -297,103 +379,102 @@
     n.classList.toggle('err', Boolean(isErr));
   }
 
-  async function checkFreighterNetwork() {
-    var r;
-    try { r = await W.api.getNetwork(); } catch (e) { return; }
-    var want = W.network === 'mainnet' ? 'PUBLIC' : 'TESTNET';
-    if (r && r.network && r.network.toUpperCase() !== want) {
-      throw new Error(T('dyn.freighter.network', { current: r.network, wanted: want }));
-    }
+  async function checkFreighterNetwork(user, network) {
+    if (await W.refresh() !== user || W.address !== user || W.network !== network) throw new Error(T('asset.walletchanged'));
+    var r = await W.api.getNetwork();
+    var want = network === 'mainnet' ? 'PUBLIC' : 'TESTNET';
+    if (!r || r.error || r.networkPassphrase !== W.passphrase(network))
+      throw new Error(T('dyn.freighter.network', { current: r && r.network || '—', wanted: want }));
+    if (W.address !== user || W.network !== network) throw new Error(T('asset.walletchanged'));
   }
 
   async function signPlan() {
     if (state.busy) return;
-    if (!W.address) { await W.connect(); if (!W.address) { setNote(T('dyn.action.connect'), true); return; } }
+    var user = W.address, network = W.network;
+    if (!user) { setNote(T('dyn.action.connect'), true); return; }
     var btn = $('sign');
     state.busy = true; btn.disabled = true; state.signing = 1; renderStepper();
-    var draft = null;
+    var credentials = null;
     var signed = false;
     try {
-      await checkFreighterNetwork();
-      var pending = pendingAuthorization();
-      if (pending && pending.user === W.address && pending.network === W.network) {
+      var pending = readScoped(PENDING_KEY, user, network);
+      if (pending) {
+        if (await W.refresh() !== user || W.address !== user || W.network !== network) throw new Error(T('asset.walletchanged'));
         setNote(T('dyn.action.recover'));
-        try { await activateAuthorization(pending); return; }
-        catch (e) {
-          if (/expired|not found|does not await/.test(e.message || '')) clearPending();
-          else throw e;
-        }
+        await activateAuthorization(pending);
+        return;
       }
-      var previous = unsignedDraft();
-      if (previous && previous.user === W.address && previous.network === W.network) {
+      await checkFreighterNetwork(user, network);
+      var previous = readScoped(UNSIGNED_KEY, user, network);
+      if (previous) {
         setNote(T('dyn.action.recoverDraft'));
-        await cancelUnsignedDraft(previous);
+        if (await cancelUnsignedDraft(previous)) return;
       }
+      if (W.address !== user || W.network !== network) throw new Error(T('asset.walletchanged'));
       setNote(T('dyn.action.build'));
       var pr = problem();
       if (pr) throw new Error(pr);
-      var credentials = { id: randomHex(16), cancelToken: randomHex(24), network: W.network, user: W.address, createdAt: Date.now() };
-      if (!saveUnsignedDraft(credentials)) throw new Error(T('dyn.action.storage'));
-      var body = { network: W.network, user: W.address, amount: String(amount()), every: every(), unit: unit(), count: count(), ceiling: state.ceiling, start: startTs(), mode: 'single', draftId: credentials.id, cancelToken: credentials.cancelToken };
+      if (!state.assetPreview || !state.assetPreview.eligible) throw new Error(T('asset.notready'));
+      credentials = { id: randomHex(16), cancelToken: randomHex(24), network: network, user: user, createdAt: Date.now() };
+      if (!saveScoped(UNSIGNED_KEY, credentials)) throw new Error(T('dyn.action.storage'));
+      var body = { destinationAsset: destinationAsset(), network: network, user: user, amount: String(amount()), every: every(), unit: unit(), count: count(), ceiling: state.ceiling, start: startTs(), mode: 'single', draftId: credentials.id, cancelToken: credentials.cancelToken };
       var response = await fetch(API + '/api/plans', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      draft = await response.json();
+      var draft = await response.json();
       if (!response.ok || draft.error) {
-        if (response.status < 500) clearUnsignedDraft();
+        if (response.status < 500) clearScoped(UNSIGNED_KEY, credentials);
         throw new Error(draft.error || T('dyn.api.unavailable'));
       }
       if (draft.id !== credentials.id || draft.cancelToken !== credentials.cancelToken) throw new Error(T('dyn.action.badresponse'));
       if (!draft.authorization) throw new Error(T('dyn.action.noauth'));
       setNote(T('dyn.action.check'));
-      var trustedQuote = await window.damlaReview.trustedQuote(body.network, body.amount);
-      var checked = window.damlaReview.verifyDraft(draft, body, { quoteXlm: trustedQuote.amount, now: trustedQuote.now });
-      var approved = window.confirm(T('dyn.review', {
+      var trustedQuote = await window.damlaReview.trustedQuote(body.network, body.amount, body.destinationAsset, draft.path || [], body.user);
+      var checked = window.damlaReview.verifyDraft(draft, body, { quoteAmount: trustedQuote.amount, routeAmount: trustedQuote.routeAmount, path: trustedQuote.path, signerWeight: trustedQuote.signerWeight, now: trustedQuote.now });
+      if (W.address !== body.user || W.network !== body.network) throw new Error(T('asset.walletchanged'));
+      var approved = window.confirm(T('asset.review', {
         count: checked.count, amount: checked.amount, wallet: checked.user,
-        floor: checked.floorXlm, first: new Date(checked.firstTime * 1000).toLocaleString(L.locale),
+        code: checked.destinationAsset.code, issuer: checked.destinationAsset.issuer || T('asset.native'), route: ['USDC'].concat(checked.path.map(function (a) { return a.code; }), [checked.destinationAsset.code]).join(' → '), floor: checked.floorAmount, first: new Date(checked.firstTime * 1000).toLocaleString(L.locale),
         minutes: checked.periodSeconds / 60, reserve: checked.reserveXlm
       }));
       if (!approved) throw new Error(T('dyn.action.cancelled'));
+      await checkFreighterNetwork(body.user, body.network);
       setNote(T('dyn.action.sign'));
-      var s = await W.api.signTransaction(draft.authorization.xdr, { networkPassphrase: W.passphrase(draft.network), address: W.address });
+      var s = await W.api.signTransaction(draft.authorization.xdr, { networkPassphrase: W.passphrase(body.network), address: body.user });
       if (s.error || !s.signedTxXdr) throw new Error(s.error ? (s.error.message || T('dyn.sign.declined')) : T('dyn.sign.noresponse'));
+      if (s.signerAddress && s.signerAddress !== body.user) throw new Error(T('asset.walletchanged'));
       signed = true;
-      clearUnsignedDraft();
       setNote(T('dyn.action.activate'));
-      var authorization = { id: draft.id, network: draft.network, user: W.address, signedXdr: s.signedTxXdr, cancelToken: draft.cancelToken };
-      savePending(authorization);
+      var authorization = { id: draft.id, network: body.network, user: body.user, signedXdr: s.signedTxXdr, cancelToken: credentials.cancelToken };
+      saveScoped(PENDING_KEY, authorization);
       await activateAuthorization(authorization);
     } catch (e) {
       var message = e.message || String(e);
-      if (!signed) {
-        var unfinished = unsignedDraft();
-        if (unfinished && unfinished.network === W.network && unfinished.user === W.address) try { await cancelUnsignedDraft(unfinished); }
+      if (!signed && credentials && readScoped(UNSIGNED_KEY, user, network)?.id === credentials.id) {
+        try { await cancelUnsignedDraft(credentials); }
         catch (cleanupError) { message += ' · ' + (cleanupError.message || String(cleanupError)); }
       }
       setNote(message, true);
-    } finally { state.busy = false; btn.disabled = Boolean(problem()) || !netEnabled(); state.signing = 0; renderStepper(); }
+    } finally { state.busy = false; renderNetwork(); state.signing = 0; renderStepper(); }
   }
 
   function renderMyPlans() {
     var box = $('my-plans');
-    if (!box) return;
-    var all = savedPlans().filter(function (p) { return !W.address || p.user === W.address; });
-    if (!all.length) { box.hidden = true; return; }
     box.hidden = false;
-    box.innerHTML = '<h2>' + esc(T('app.myplans')) + '</h2>' + all.map(function (p) {
-      if (!/^[a-f0-9]{32}$/.test(String(p.id))) return '';
-      var tag = p.network === 'mainnet' ? 'mainnet' : 'testnet';
-      return '<a class="plan-link" href="plan.html?id=' + p.id + '"><span class="tag ' + tag + '">' + esc(T('common.' + tag)) + '</span> ' + p.id.slice(0, 8) + '… <span class="dim">' + esc(new Date(p.createdAt * 1000).toLocaleString(L.locale)) + '</span></a>';
-    }).join('');
+    box.innerHTML = '<a class="plan-link" href="plans.html">' + esc(T('app.myplans')) + '</a>';
   }
 
+  $('asset-choice').addEventListener('change', function () { $('custom-asset').hidden = this.value !== 'custom'; invalidateAsset(); refresh(); });
+  $('asset-identity').addEventListener('input', function () { invalidateAsset(); refresh(); });
   ['every', 'count', 'start'].forEach(function (id) { $(id).addEventListener('input', refresh); $(id).addEventListener('change', refresh); });
   $('unit').addEventListener('change', refresh);
   bindOpts('ceiling', function (el) { state.ceiling = Number(el.dataset.s); var l = $('ceil-label'); if (l) l.textContent = state.ceiling + '%'; refresh(); });
-  $('amount').addEventListener('input', function () { state.quote = null; refresh(); renderAccount(); });
+  $('amount').addEventListener('input', function () { invalidateAsset(); refresh(); renderAccount(); });
   $('sign').addEventListener('click', signPlan);
-  document.addEventListener('damla:connected', function () { setNote(''); loadAccount(); renderMyPlans(); renderPreview(); });
-  document.addEventListener('damla:network', function () { state.quote = null; pilotDefaults(); refresh(); loadAccount(); renderMyPlans(); });
-  window.addEventListener('focus', loadAccount);
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) loadAccount(); });
+  document.addEventListener('damla:connected', function () { state.account = null; renderAccount(); invalidateAsset(); refresh(); setNote(''); loadAccount(); });
+  document.addEventListener('damla:network', function () { state.account = null; renderAccount(); invalidateAsset(); pilotDefaults(); refresh(); loadAccount(); });
+  function refreshWalletChecks() { invalidateAsset(); refresh(); loadAccount(); }
+  window.addEventListener('focus', refreshWalletChecks);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refreshWalletChecks(); });
+  window.addEventListener('storage', function (e) { if (!e.key || e.key.indexOf(PENDING_KEY) === 0) renderNetwork(); });
   document.addEventListener('damla:language', function () {
     var mainnetButton = document.querySelector('#net-switch [data-net="mainnet"]');
     if (mainnetButton && mainnetButton.classList.contains('off')) mainnetButton.title = T('app.net.closed');

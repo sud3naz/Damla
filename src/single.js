@@ -4,6 +4,8 @@ import { NETWORKS } from './config.js'
 import { resultCodes, submitXdr, transactionOrNull } from './horizon.js'
 import { PlanError, abandonDraft, publicPlan, sigBytes } from './plan.js'
 
+const recoveriesByDatabase = new WeakMap()
+
 function activate(db, plan) {
   db.exec('BEGIN')
   try {
@@ -17,6 +19,23 @@ function activate(db, plan) {
 
 /** Check whether the signed setup landed; retry it after an ambiguous network response. */
 export async function recoverAuthorization(db, planId, { submit = true } = {}) {
+  let recoveries = recoveriesByDatabase.get(db)
+  if (!recoveries) {
+    recoveries = new Map()
+    recoveriesByDatabase.set(db, recoveries)
+  }
+  const existing = recoveries.get(planId)
+  if (existing) {
+    if (!submit || existing.submit) return existing.promise
+    await existing.promise
+    return recoverAuthorization(db, planId, { submit })
+  }
+  const promise = reconcileAuthorization(db, planId, submit)
+  recoveries.set(planId, { submit, promise })
+  try { return await promise } finally { recoveries.delete(planId) }
+}
+
+async function reconcileAuthorization(db, planId, submit) {
   const plan = db.prepare('SELECT * FROM plans WHERE id = ?').get(planId)
   if (!plan || plan.status !== 'authorizing' || plan.mode !== 'single') return plan ? publicPlan(db, planId) : null
   const net = NETWORKS[plan.network]
@@ -47,7 +66,7 @@ export async function recoverAuthorization(db, planId, { submit = true } = {}) {
     const rc = resultCodes(err)
     if (rc.tx === 'tx_failed') {
       const found = await transactionOrNull(net, plan.setup_hash)
-      if (found) return recoverAuthorization(db, planId, { submit: false })
+      if (found) return reconcileAuthorization(db, planId, false)
     }
     throw new PlanError(`authorization not yet confirmed (${rc.tx || rc.message}); retry activation`, 503)
   }
@@ -56,7 +75,8 @@ export async function recoverAuthorization(db, planId, { submit = true } = {}) {
 export async function authorizeSingle(db, planId, signedXdr) {
   const plan = db.prepare('SELECT * FROM plans WHERE id = ?').get(planId)
   if (!plan) throw new PlanError('plan not found', 404)
-  if (plan.mode !== 'single' || !['draft', 'authorizing'].includes(plan.status)) throw new PlanError('plan does not await single authorization')
+  if (plan.mode !== 'single' || (!plan.finalized_at && !['draft', 'authorizing'].includes(plan.status)))
+    throw new PlanError('plan does not await single authorization')
   if (typeof signedXdr !== 'string') throw new PlanError('signed authorization XDR required')
   const net = NETWORKS[plan.network]
   let tx
@@ -66,6 +86,7 @@ export async function authorizeSingle(db, planId, signedXdr) {
   const user = Keypair.fromPublicKey(plan.user)
   const signatures = tx.signatures.map(sigBytes)
   if (signatures.length !== 1 || !user.verify(hash, signatures[0])) throw new PlanError('authorization needs exactly one valid wallet signature')
+  if (plan.finalized_at) return publicPlan(db, planId)
   if (plan.status === 'authorizing' && plan.setup_xdr !== tx.toXDR()) throw new PlanError('a different authorization is already pending')
   if (plan.status === 'draft') {
     db.prepare("UPDATE plans SET status = 'authorizing', setup_xdr = ?, next_check_at = 0 WHERE id = ? AND status = 'draft'")

@@ -78,7 +78,7 @@ test('cancel and export need the plan token', () => {
   assert.equal(cancelPlan(db, d.id, d.token).status, 'cancelled')
 })
 
-test('http: export is POST + token, list-by-user is gone, oversized body is 413, 500s carry no detail', async () => {
+test('http: export is POST + token, wallet list contains no capabilities, oversized body is 413, 500s carry no detail', async () => {
   const d = syntheticDraft()
   finalize(db, d.id, d.userSigned)
   assert.equal((await fetch(`${base}/api/plans/${d.id}/export`)).status, 404)
@@ -86,7 +86,11 @@ test('http: export is POST + token, list-by-user is gone, oversized body is 413,
   assert.equal(noTok.status, 403)
   const ok = await fetch(`${base}/api/plans/${d.id}/export`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: d.token }) })
   assert.equal(ok.status, 200)
-  assert.equal((await fetch(`${base}/api/plans?user=${d.user.publicKey()}`)).status, 404)
+  const listed = await fetch(`${base}/api/plans?network=testnet&user=${d.user.publicKey()}`).then(r => r.json())
+  assert.ok(listed.plans.some(p => p.id === d.id))
+  const serialized = JSON.stringify(listed)
+  for (const key of ['cancelToken', 'cancel_hash', 'channel_secret', 'setup_xdr', '"xdr"']) assert.equal(serialized.includes(key), false)
+  assert.equal(serialized.includes(d.token), false)
   const big = await fetch(`${base}/api/plans/${d.id}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: 'x'.repeat(300 * 1024) })
   assert.equal(big.status, 413)
   const pub = await fetch(`${base}/api/plans/${d.id}`).then((x) => x.json())

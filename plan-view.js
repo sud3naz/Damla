@@ -20,12 +20,18 @@
   function safeUrl(u) { return /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._~\/-]*)?$/.test(u) ? u : '#'; }
   function num(v, d) { var n = Number(v); return isFinite(n) ? n.toFixed(d) : '?'; }
   function short(h) { return h.slice(0, 8) + '…' + h.slice(-6); }
+  function transactionLink(explorer, tx) {
+    var hash = tx.explorerHash || (/outer hash ([a-f0-9]{64})\b/.exec(tx.note || '') || [])[1] || tx.hash;
+    return /^[a-f0-9]{64}$/.test(hash || '')
+      ? '<a href="' + explorer + '/tx/' + hash + '" target="_blank" rel="noopener">' + esc(short(hash)) + '</a>' : '';
+  }
 
   async function load() {
     if (!/^[a-f0-9]{32}$/.test(id)) { $('plan').innerHTML = '<p class="warn">' + esc(T('plan.noid')) + '</p>'; return; }
     var p;
     try { p = await fetch(API + '/api/plans/' + id).then(function (x) { return x.json(); }); } catch (e) { $('plan').innerHTML = '<p class="warn">' + esc(T('dyn.api.unavailable')) + '</p>'; return; }
     if (p.error) { $('plan').innerHTML = '<p class="warn">' + esc(/not found/i.test(p.error) ? T('plan.notfound') : T('dyn.api.unavailable')) + '</p>'; return; }
+    if (p.status === 'building') { $('plan').innerHTML = '<p class="dim">' + esc(T('plan.loading')) + '</p>'; return; }
     currentPlan = p;
     render(p);
   }
@@ -37,21 +43,24 @@
   }
 
   function render(p) {
+    var asset = p.destinationAsset || { code: 'XLM', issuer: null };
+    var code = asset.code;
     var buys = p.txs.filter(function (t) { return t.kind === 'buy'; });
     var done = buys.filter(function (t) { return t.status === 'success'; }).length;
-    var totalXlm = buys.reduce(function (s, t) { return s + (Number(t.receivedXlm) || 0); }, 0);
+    var received = buys.reduce(function (s, t) { return s + (Number(t.receivedAmount || t.receivedXlm) || 0); }, 0);
     var now = Math.floor(Date.now() / 1000);
-    var next = buys.find(function (t) { return t.status === 'pending'; });
+    var next = p.nextPurchaseAt;
     var explorer = safeUrl(p.explorer);
     var netTag = p.network === 'mainnet' ? 'mainnet' : 'testnet';
     var head = '<div class="plan-head">'
       + '<div><span class="tag ' + netTag + '">' + esc(T('common.' + netTag)) + '</span> <span class="tag st-' + esc(p.status) + '">' + esc(T('plan.status.' + p.status)) + '</span></div>'
-      + '<h1>' + esc(p.amount) + ' USDC → XLM, ' + cadence(p) + ' × ' + esc(p.count) + '</h1>'
+      + '<h1>' + esc(p.amount) + ' USDC → ' + esc(code) + ', ' + cadence(p) + ' × ' + esc(p.count) + '</h1>'
       + '<div class="kv">'
+      + (asset.issuer ? '<div><span>' + esc(T('asset.identity')) + '</span><b class="mono asset-issuer">' + esc(code + ':' + asset.issuer) + '</b></div>' : '')
       + '<div><span>' + esc(T('plan.bought')) + '</span><b>' + done + ' / ' + esc(p.count) + '</b></div>'
-      + '<div><span>' + esc(T('plan.received')) + '</span><b>' + totalXlm.toFixed(4) + '</b></div>'
-      + '<div><span>' + esc(T('plan.floor')) + '</span><b>' + num(buys[0] && buys[0].destMin, 4) + ' XLM</b> <i>' + esc(T('plan.floor.detail', { quote: num(p.quoteXlm, 4), ceiling: p.ceiling })) + '</i></div>'
-      + '<div><span>' + esc(T('plan.next')) + '</span><b>' + (next ? (next.minTime > now ? esc(T('plan.opens', { date: new Date(next.minTime * 1000).toLocaleString(L.locale) })) : esc(T('plan.open'))) : '—') + '</b></div>'
+      + '<div><span>' + esc(T('asset.received', { code: code })) + '</span><b>' + received.toFixed(4) + '</b></div>'
+      + '<div><span>' + esc(T('plan.floor')) + '</span><b>' + num(buys[0] && buys[0].destMin, 4) + ' ' + esc(code) + '</b> <i>' + esc(T('asset.floor.detail', { quote: num(p.quoteAmount || p.quoteXlm, 4), code: code, ceiling: p.ceiling })) + '</i></div>'
+      + '<div><span>' + esc(T('plan.next')) + '</span><b>' + (next ? (next > now ? esc(T('plan.opens', { date: new Date(next * 1000).toLocaleString(L.locale) })) : esc(T('plan.open'))) : '—') + '</b></div>'
       + '<div><span>' + esc(T('common.wallet')) + '</span><b class="mono">' + esc(p.user) + '</b></div>'
       + '<div><span>' + esc(T('plan.channel')) + '</span><b class="mono"><a href="' + explorer + '/account/' + esc(p.channel) + '" target="_blank" rel="noopener">' + esc(p.channel) + '</a></b> <i>' + esc(T(p.channelKeyDestroyed ? 'plan.key.cleared' : 'plan.key.held')) + '</i></div>'
       + '</div></div>';
@@ -59,9 +68,10 @@
     var rows = buys.map(function (t) {
       var s = STATUS[t.status] || [t.status, ''];
       var when = t.status === 'success' ? fmt(t.executedAt) : fmt(t.minTime) + ' → ' + fmt(t.maxTime);
+      var link = t.status === 'success' || t.status === 'failed' ? transactionLink(explorer, t) : '';
       var res = t.status === 'success'
-        ? '<b>' + num(t.receivedXlm, 4) + ' XLM</b> · ' + esc(T('plan.ledger')) + ' ' + esc(t.ledger) + ' · <a href="' + explorer + '/tx/' + esc(t.hash) + '" target="_blank" rel="noopener">' + esc(short(String(t.hash))) + '</a>' + (t.note ? '<br><span class="dim small">' + esc(t.note) + '</span>' : '')
-        : esc(t.note || (t.status === 'pending' && t.minTime > now ? T('plan.early', { date: new Date(t.minTime * 1000).toLocaleString(L.locale) }) : ''));
+        ? '<b>' + num(t.receivedAmount || t.receivedXlm, 4) + ' ' + esc(code) + '</b> · ' + esc(T('plan.ledger')) + ' ' + esc(t.ledger) + (link ? ' · ' + link : '') + (t.note ? '<br><span class="dim small">' + esc(t.note) + '</span>' : '')
+        : esc(t.note || (t.status === 'pending' && t.minTime > now ? T('plan.early', { date: new Date(t.minTime * 1000).toLocaleString(L.locale) }) : '')) + (link ? '<br>' + link : '');
       return '<tr><td>' + esc(t.idx) + '</td><td><span class="pill ' + s[1] + '">' + esc(T('plan.status.' + s[0])) + '</span></td><td>' + when + '</td><td>' + res + '</td></tr>';
     }).join('');
 
@@ -71,6 +81,7 @@
     if (!mine) actions += '<span class="dim small">' + esc(T('plan.device')) + '</span>';
 
     $('plan').innerHTML = head
+      + (p.note ? '<p class="dim small">' + esc(p.note) + '</p>' : '')
       + '<table class="txs"><thead><tr><th>#</th><th>' + esc(T('plan.col.status')) + '</th><th>' + esc(T('plan.col.window')) + '</th><th>' + esc(T('plan.col.result')) + '</th></tr></thead><tbody>' + rows + '</tbody></table>'
       + '<div class="actions">' + actions + '</div>'
       + '<p class="dim small">' + esc(T('plan.disclosure')) + '</p>';

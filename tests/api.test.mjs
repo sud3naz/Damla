@@ -75,6 +75,34 @@ test('plan creation validates before touching the network', async () => {
   assert.match((await r.json()).error, /invalid user/)
 })
 
+test('asset quote exposes identity, route and receiving blockers without preparing a transaction', async () => {
+  const net = NETWORKS.testnet, api = horizon(net), oldLoad = api.loadAccount, oldFetch = globalThis.fetch
+  const issuer = Keypair.random().publicKey(), wallet = Keypair.random().publicKey()
+  let balances = [], records = [{ path: [{ asset_type: 'native' }], destination_amount: '4.0000000' }]
+  api.loadAccount = async address => ({ account_id: address, balances: address === wallet ? balances : [] })
+  globalThis.fetch = async (url, ...args) => String(url).startsWith(net.horizon)
+    ? Response.json({ _embedded: { records } }) : oldFetch(url, ...args)
+  try {
+    const endpoint = `${base}/api/quote?network=testnet&amount=2&asset=${encodeURIComponent(`TEST:${issuer}`)}&address=${wallet}`
+    let response = await oldFetch(endpoint).then(r => r.json())
+    assert.equal(response.destinationAsset.issuer, issuer)
+    assert.equal(response.quoteAmount, '4.0000000')
+    assert.equal(response.reason, 'missing_trustline')
+    assert.equal(response.eligible, false)
+    balances = [{ asset_code: 'TEST', asset_issuer: issuer, balance: '0', limit: '100', is_authorized: true }, { asset_code: net.usdc.code, asset_issuer: net.usdc.issuer, balance: '100', is_authorized: true }]
+    response = await oldFetch(endpoint).then(r => r.json())
+    assert.equal(response.eligible, true)
+    assert.deepEqual(response.path, [{ code: 'XLM', issuer: null }])
+    assert.equal(response.xlm, null)
+    records = []
+    response = await oldFetch(endpoint).then(r => r.json())
+    assert.equal(response.eligible, false)
+    assert.equal(response.path, null)
+    assert.equal((await oldFetch(`${base}/api/quote?network=testnet&asset=${issuer}`)).status, 400)
+    assert.equal((await oldFetch(`${base}/api/plans?network=testnet&user=${wallet}&limit=51`)).status, 400)
+  } finally { api.loadAccount = oldLoad; globalThis.fetch = oldFetch }
+})
+
 test('invalid drafts cannot consume the shared funding budget', async () => {
   const endpoint = `${base}/api/plans`
   const body = { network: 'testnet', user: 'nope', amount: '1', every: 1, unit: 'weeks', count: 2, ceiling: 25 }

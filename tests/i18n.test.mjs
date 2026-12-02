@@ -33,7 +33,7 @@ test('all five languages cover each interface string and keep interpolation fiel
 });
 
 test('every translated HTML label resolves in all languages', async () => {
-  for (const page of ['index.html', 'app.html', 'plan.html', 'docs.html', 'faq.html']) {
+  for (const page of ['index.html', 'app.html', 'plan.html', 'plans.html', 'docs.html', 'faq.html']) {
     const html = await readFile(resolve(root, page), 'utf8');
     for (const [, key] of html.matchAll(/data-i18n(?:-aria|-placeholder)?="([^"]+)"/g)) {
       assert.ok(translations.en[key], `${page} has missing translation ${key}`);
@@ -43,7 +43,7 @@ test('every translated HTML label resolves in all languages', async () => {
 });
 
 test('dynamic planner and plan labels resolve in all languages', async () => {
-  for (const page of ['app.js', 'plan-view.js']) {
+  for (const page of ['app.js', 'plan-view.js', 'plans-view.js']) {
     const code = await readFile(resolve(root, page), 'utf8');
     for (const [, key] of code.matchAll(/\bT\('([^']+)'/g)) {
       if (key.endsWith('.')) continue; // Variable suffixes are checked below.
