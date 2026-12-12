@@ -70,3 +70,44 @@ test('portfolio endpoint validates the wallet and Telegram is unavailable withou
   assert.deepEqual((await response.json()).assets,[])
   assert.equal((await fetch(base+'telegram',{method:'POST',body:'{}'})).status,503)
 })
+
+test('portfolio UI drops late data after reconnect and distinguishes missing quotes in every locale', async t => {
+  const { readFileSync } = await import('node:fs')
+  const { runInNewContext } = await import('node:vm')
+  const handlers = {}, requests = []
+  const nodes = []
+  const root = { replaceChildren() { nodes.length = 0 }, append() {} }
+  const document = {
+    getElementById: () => root,
+    addEventListener(name, fn) { handlers[name] = fn },
+    createElement(tag) {
+      const node = { tag, append() {}, setAttribute() {} }
+      nodes.push(node)
+      return node
+    }
+  }
+  const account = { address: wallet, network: 'testnet', apiBase: '' }
+  const language = { language: 'en', locale: 'en', t: key => key }
+  const window = { damlaWallet: account, damlaI18n: language }
+  const fetch = () => new Promise(resolve => requests.push(data => resolve({ ok: true, json: async () => data })))
+  runInNewContext(readFileSync(new URL('../portfolio.js', import.meta.url), 'utf8'),
+    { window, document, fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval() {} })
+  const report = await portfolio(fixture(t), net, wallet, async () => null)
+  account.address = Keypair.random().publicKey()
+  const reload = handlers['damla:connected']()
+  requests[1]({ ...report, user: account.address })
+  await reload
+  requests[0]({ user: wallet, network: 'testnet', assets: [] })
+  await new Promise(resolve => setImmediate(resolve))
+  for (const [code, missing] of Object.entries({ en:'Unavailable', tr:'Veri yok', fr:'Indisponible', es:'No disponible', de:'Nicht verfügbar' })) {
+    language.language = language.locale = code
+    handlers['damla:language']()
+    assert.equal(root.hidden, false)
+    assert.ok(nodes.some(n => n.textContent === target.issuer))
+    assert.ok(nodes.some(n => n.textContent === missing))
+  }
+  account.address = null
+  await handlers['damla:connected']()
+  assert.equal(root.hidden, true)
+  assert.equal(nodes.length, 0)
+})
