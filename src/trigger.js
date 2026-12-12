@@ -8,7 +8,7 @@
 import { NETWORKS } from './config.js'
 import { balances, loadAccountOrNull, quotePurchase, resultCodes, server, transactionOrNull } from './horizon.js'
 import { submitWithFeeBump } from './feebump.js'
-import { abandonDraft, receivedXlm } from './plan.js'
+import { abandonDraft, receivedAmounts } from './plan.js'
 import { recoverAuthorization } from './single.js'
 
 import { amountUnits, storedAsset, storedPath, receiveCheck } from './assets.js'
@@ -17,7 +17,7 @@ const CLOCK_MARGIN = 6 // seconds
 const TERMINAL = new Set(['success', 'failed', 'expired', 'superseded', 'cancelled'])
 
 export function createTrigger(db, { log = console.log, now = () => Math.floor(Date.now() / 1000) } = {}) {
-  const setTx = db.prepare('UPDATE txs SET status = ?, note = ?, result_code = ?, ledger = ?, received_xlm = ?, executed_at = ?, attempts = attempts + ? WHERE plan_id = ? AND idx = ?')
+  const setTx = db.prepare('UPDATE txs SET status = ?, note = ?, result_code = ?, ledger = ?, received_xlm = ?, receipts = ?, executed_at = ?, attempts = attempts + ? WHERE plan_id = ? AND idx = ?')
   const noteTx = db.prepare('UPDATE txs SET note = ? WHERE plan_id = ? AND idx = ?')
   const setPlanIfActive = db.prepare("UPDATE plans SET status = ?, note = ?, ended_at = ? WHERE id = ? AND status = 'active'")
   const setPlanIfRunning = db.prepare("UPDATE plans SET status = ?, note = ?, ended_at = ? WHERE id = ? AND status IN ('active', 'completed')")
@@ -31,17 +31,22 @@ export function createTrigger(db, { log = console.log, now = () => Math.floor(Da
   const WAIT_RETRY = 30 // seconds between re-checks while a purchase waits on funds or price
 
   function mark(planId, idx, status, note, extra = {}) {
-    setTx.run(status, note ?? null, extra.code ?? null, extra.ledger ?? null, extra.received ?? null, extra.executedAt ?? null, extra.attempt ? 1 : 0, planId, idx)
+    setTx.run(status, note ?? null, extra.code ?? null, extra.ledger ?? null, extra.received ?? null, extra.receipts ? JSON.stringify(extra.receipts) : null, extra.executedAt ?? null, extra.attempt ? 1 : 0, planId, idx)
+  }
+
+  function receiptFields(plan, tx, result) {
+    if (tx.kind !== 'buy') return {}
+    if (plan.basket) return { receipts: receivedAmounts(result, JSON.parse(plan.basket).length) }
+    return { received: receivedAmounts(result, 1)?.[0] ?? null }
   }
 
   async function reconcile(net, plan, tx) {
     const record = await transactionOrNull(net, tx.hash)
     if (!record) return null
     const success = record.successful === true
-    const received = success ? receivedXlm(record.result_xdr) : null
     const confirmedAt = record.created_at ? Math.floor(Date.parse(record.created_at) / 1000) : NaN
     mark(plan.id, tx.idx, success ? 'success' : 'failed', 'confirmed from Horizon by transaction hash', {
-      ledger: record.ledger, received,
+      ledger: record.ledger, ...(success ? receiptFields(plan, tx, record.result_xdr) : {}),
       executedAt: Number.isFinite(confirmedAt) ? confirmedAt : now(),
     })
     log(`[${plan.id.slice(0, 8)}] #${tx.idx} reconciled ${success ? 'success' : 'failed'} ledger ${record.ledger}`)
@@ -51,14 +56,13 @@ export function createTrigger(db, { log = console.log, now = () => Math.floor(Da
   async function submit(net, plan, tx) {
     try {
       const res = await submitWithFeeBump(net, tx.xdr, { log: (m) => log(`[${plan.id.slice(0, 8)}] #${tx.idx} ${m}`) })
-      const received = receivedXlm(res.result_xdr)
       const note = res.bumped ? `fee bumped by the treasury (${res.feePerOp} stroops/op), outer hash ${res.hash}` : null
-      mark(plan.id, tx.idx, 'success', note, { ledger: res.ledger, received, executedAt: now(), attempt: true })
-      log(`[${plan.id.slice(0, 8)}] #${tx.idx} success ledger ${res.ledger} received ${received} ${storedAsset(plan).code} hash ${res.hash}${res.bumped ? ' (fee bumped)' : ''}`)
+      mark(plan.id, tx.idx, 'success', note, { ledger: res.ledger, ...receiptFields(plan, tx, res.result_xdr), executedAt: now(), attempt: true })
+      log(`[${plan.id.slice(0, 8)}] #${tx.idx} success ledger ${res.ledger} hash ${res.hash}${res.bumped ? ' (fee bumped)' : ''}`)
       return 'success'
     } catch (err) {
       const rc = resultCodes(err)
-      const opCode = rc.ops[0] || null
+      const opCode = rc.ops.find(code => code !== 'op_success') || null
       if (rc.tx === 'tx_failed') {
         // sequence slot consumed, fee paid, operation failed
         mark(plan.id, tx.idx, 'failed', `operation failed: ${opCode}`, { code: opCode, executedAt: now(), attempt: true })
@@ -199,21 +203,25 @@ export function createTrigger(db, { log = console.log, now = () => Math.floor(Da
         nextCheck = t + WAIT_RETRY
         break
       }
-      const destination = storedAsset(plan)
-      const route = await quotePurchase(net, plan.amount, destination, storedPath(plan))
-      const quote = route?.amount
-      if (!quote) { noteTx.run('waiting: no liquidity on the approved USDC purchase path', plan.id, tx.idx); nextCheck = t + WAIT_RETRY; break }
-      const receiving = receiveCheck(user, destination, quote)
-      if (!receiving.receivable) {
-        noteTx.run(`waiting: selected asset ${receiving.reason}`, plan.id, tx.idx)
-        nextCheck = t + WAIT_RETRY
-        break
+      const legs = plan.basket ? JSON.parse(plan.basket) : [{
+        destinationAsset: storedAsset(plan), amount: plan.amount, path: storedPath(plan), destMin: tx.dest_min,
+      }]
+      let blocker = null
+      for (const { destinationAsset: asset, amount, path, destMin } of legs) {
+        const quote = (await quotePurchase(net, amount, asset, path))?.amount
+        if (!quote) blocker = 'no liquidity on the approved USDC purchase path'
+        else {
+          const receiving = receiveCheck(user, asset, quote)
+          if (!receiving.receivable) blocker = 'selected asset ' + receiving.reason
+          else if (amountUnits(quote) < amountUnits(destMin))
+            blocker = `market gives ${quote} ${asset.code}, floor is ${destMin} (price above your ceiling)`
+        }
+        if (blocker) {
+          noteTx.run('waiting: ' + (plan.basket ? asset.code + ' — ' : '') + blocker, plan.id, tx.idx)
+          break
+        }
       }
-      if (amountUnits(quote) < amountUnits(tx.dest_min)) {
-        noteTx.run(`waiting: market gives ${quote} ${destination.code}, floor is ${tx.dest_min} (price above your ceiling)`, plan.id, tx.idx)
-        nextCheck = t + WAIT_RETRY
-        break
-      }
+      if (blocker) { nextCheck = t + WAIT_RETRY; break }
       // Network checks above yielded to the API, so a stop may have landed.
       // Mark the actual submission in flight before yielding again; the API
       // returns 409 instead of claiming that an in-flight buy has stopped.

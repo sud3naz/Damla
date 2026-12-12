@@ -1,0 +1,124 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { Keypair } from '@stellar/stellar-sdk'
+import { openDb } from '../src/db.js'
+import { createTelegram } from '../src/telegram.js'
+
+const network = 'testnet'
+function fixture(t) {
+  const db = openDb(':memory:')
+  t.after(() => db.close())
+  const key = Keypair.random(), user = key.publicKey()
+  const messages = [], updates = [], outcomes = []
+  let time = 1777000000, weight = 1
+  const config = {
+    bot: 'DamlaTestBot', token: 'dummy', now: () => time,
+    loadAccount: async () => ({ signers: [{ key: user, weight }], thresholds: { high_threshold: 1 } }),
+    transport: async (method, body) => {
+      if (method === 'getUpdates') return { ok: true, result: updates.splice(0) }
+      messages.push(body)
+      return outcomes.shift() || { ok: true }
+    }
+  }
+  const tg = createTelegram(db, config)
+  function command(text, type = 'private') {
+    updates.push({ update_id: 42, message: { date: time, chat: { id: 457, type }, from: { id: 457 }, text } })
+  }
+  async function pair() {
+    command('/start')
+    await tg.tick()
+    return messages.pop().text.split('\n').at(-1)
+  }
+  const challenge = (code, choice = 'enable') => tg.handle({ network, user, action: 'challenge', code, choice })
+  function verify(c, signer = key) {
+    const hash = createHash('sha256').update('Stellar Signed Message:\n' + c.message).digest()
+    return tg.handle({ network, user, action: 'verify', challenge: c.challenge, signature: Buffer.from(signer.sign(hash)).toString('base64') })
+  }
+  function plan(id, net = network, status = 'pending') {
+    db.prepare(`INSERT INTO plans(id,network,user,channel,cancel_hash,amount,period,period_seconds,count,ceiling,quote_xlm,start_seq,t0,status,created_at,finalized_at,basket)
+       VALUES(?,?,?,'channel','HIDDEN','4','1 day',86400,2,25,'1','1',1,'active',1,1,?)`)
+      .run(id, net, user, JSON.stringify([{ destinationAsset: {code:'XLM'} },{ destinationAsset: {code:'DMLA', issuer:'issuer'} }]))
+    db.prepare(`INSERT INTO txs(plan_id,idx,kind,hash,seq,min_time,max_time,min_seq_age,xdr,status,receipts)
+        VALUES(?,1,'buy',?,'2',1,2,0,'SECRET',?,'["1.7","2.1"]')`).run(id, 'a'.repeat(64), status)
+  }
+  return { tg, db, plan, config, user, messages, outcomes, command, pair, challenge, verify, advance: s => { time += s }, revoke: () => { weight = 0 } }
+}
+
+test('Telegram stays off without credentials and rejects mainnet, groups, invalid proofs and replays', async t => {
+  const f = fixture(t)
+  await assert.rejects(createTelegram(f.db,{ token:'' }).handle({}), /unavailable/)
+  await assert.rejects(f.tg.handle({network:'mainnet',action:'config'}), /verification/)
+  f.command('/start','group')
+  await f.tg.tick()
+  assert.equal(f.messages.length,0)
+  const code = await f.pair()
+  const c = await f.challenge(code)
+  await assert.rejects(f.verify(c, Keypair.random()), /verification/)
+  await assert.rejects(f.verify({...c,message:c.message.replace('enable','disable')}), /verification/)
+  assert.equal((await f.verify(c)).enabled,true)
+  await assert.rejects(f.verify(c), /verification/)
+  await assert.rejects(f.challenge(code), /verification/)
+  assert.equal((await f.verify(await f.challenge('', 'disable'))).enabled,false)
+  assert.equal(f.db.prepare('SELECT * FROM tg_links').get(),undefined)
+})
+
+test('Telegram rejects expired codes, expired proofs, revoked keys and /stop during pairing', async t => {
+  const f = fixture(t), code = await f.pair(), c = await f.challenge(code)
+  f.advance(181)
+  await assert.rejects(f.verify(c), /verification/)
+  f.advance(120)
+  await assert.rejects(f.challenge(code), /verification/)
+  const next = await f.challenge(await f.pair())
+  f.command('/stop')
+  await f.tg.tick()
+  await assert.rejects(f.verify(next), /verification/)
+  f.revoke()
+  await assert.rejects(f.verify(await f.challenge(await f.pair())), /verification/)
+})
+
+test('Telegram delivers only new testnet outcomes and persists retry and duplicate suppression across restarts', async t => {
+  const f = fixture(t)
+  f.plan('old', network, 'success')
+  await f.verify(await f.challenge(await f.pair()))
+  f.plan('main','mainnet','success')
+  f.plan('current',network,'success')
+  f.outcomes.push({ok:false,error_code:429,parameters:{retry_after:60}})
+  await f.tg.tick()
+  assert.equal(f.messages.length,1)
+  assert.match(f.messages[0].text,/1.7 XLM\n2.1 DMLA/)
+  assert.match(f.messages[0].text,/stellar.expert\/explorer\/testnet\/tx\/a{64}/)
+  assert.doesNotMatch(f.messages[0].text,/SECRET|HIDDEN/)
+  const next = createTelegram(f.db, f.config)
+  await next.tick()
+  assert.equal(f.messages.length,1)
+  f.advance(60)
+  await next.tick()
+  await next.tick()
+  assert.equal(f.messages.length,2)
+  assert.deepEqual(f.messages[0],f.messages[1])
+  f.plan('waiting')
+  f.db.exec("UPDATE txs SET note='waiting: user has 0 USDC, needs 4 SECRET' WHERE plan_id='waiting'")
+  await next.tick()
+  assert.match(f.messages[2].text,/insufficient/)
+  f.db.exec("UPDATE txs SET status='expired' WHERE plan_id='waiting'")
+  f.db.exec("UPDATE plans SET status='completed' WHERE id='waiting'")
+  await next.tick()
+  assert.match(f.messages[3].text,/skipped.*insufficient/)
+  assert.doesNotMatch(f.messages[3].text,/SECRET/)
+  assert.match(f.messages[4].text,/Plan completed/)
+  f.command('/stop')
+  await next.tick()
+  f.plan('after',network,'success')
+  await next.tick()
+  assert.equal(f.messages.length,6)
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM tg_outbox').get().n,0)
+})
+
+test('a signed opt-out invalidates outstanding link prompts for this wallet',async t=>{
+  const f = fixture(t)
+  const old = await f.challenge(await f.pair())
+  await f.verify(await f.challenge('', 'disable'))
+  await assert.rejects(f.verify(old), /verification/)
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM tg_links').get().n,0)
+})

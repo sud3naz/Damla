@@ -26,7 +26,8 @@ import { Account, Keypair, Operation, StrKey, Transaction, TransactionBuilder, x
 import { LIMITS, NETWORKS, UNITS } from './config.js'
 import { friendbot, fundFromTreasury, loadAccountOrNull, quotePurchase, resultCodes, server, treasuryPublic, usdcAsset } from './horizon.js'
 
-import { amountUnits, assetId, parseAsset, sdkAsset, storedAsset, storedPath, requireReceivable } from './assets.js'
+import { allocateBasket } from './basket.js'
+import { stroopsToAmount, amountUnits, assetId, parseAsset, sdkAsset, storedAsset, storedPath, requireReceivable } from './assets.js'
 
 export class PlanError extends Error {
   constructor(message, status = 400) { super(message); this.status = status }
@@ -75,9 +76,12 @@ export function validateParams(p, now = Math.floor(Date.now() / 1000)) {
     if (start > now + LIMITS.maxStartDelaySeconds) throw new PlanError('the first purchase can be at most 60 days out')
     t0 = Math.max(t0, start)
   }
-  const destinationAsset = parseAsset(p.destinationAsset)
+  const allocations = p.basket === undefined ? null : allocateBasket(p.basket, p.amount, net, p.mode)
+  const destinationAsset = allocations ? allocations[0].destinationAsset : parseAsset(p.destinationAsset)
+  if (allocations && p.destinationAsset != null && assetId(p.destinationAsset) !== assetId(destinationAsset))
+    throw new PlanError('inconsistent basket destination')
   if (assetId(destinationAsset) === assetId(net.usdc)) throw new PlanError('choose an asset different from the USDC payment asset')
-  return { destinationAsset, net, every, unit: p.unit, periodSeconds, label: periodLabel(every, p.unit), amount: String(p.amount), count, ceiling, t0 }
+  return { allocations, destinationAsset, net, every, unit: p.unit, periodSeconds, label: periodLabel(every, p.unit), amount: String(p.amount), count, ceiling, t0 }
 }
 
 /** Destination amount floor: the quote at signing, divided by (1 + ceiling%). 7 decimals, rounded down. */
@@ -87,12 +91,7 @@ export function floorFromQuote(quoteXlm, ceilingPct) {
   return stroopsToAmount(floor)
 }
 
-export function stroopsToAmount(stroops) {
-  const s = BigInt(stroops)
-  const whole = s / 10000000n
-  const frac = (s % 10000000n).toString().padStart(7, '0')
-  return `${whole}.${frac}`
-}
+export { stroopsToAmount }
 
 export function schedule({ t0, periodSeconds, count }) {
   const P = periodSeconds
@@ -109,7 +108,7 @@ export function schedule({ t0, periodSeconds, count }) {
 }
 
 /** Build (unsigned) transactions for a plan. Pure: no network access. */
-export function buildTransactions({ net, user, channelPub, startSeq, amount, destMin, t0, periodSeconds, count, mode = 'individual', destinationAsset = 'native', path = [] }) {
+export function buildTransactions({ net, user, channelPub, startSeq, amount, destMin, t0, periodSeconds, count, mode = 'individual', destinationAsset = 'native', path = [], basket = null }) {
   const { windows, mergeMinTime } = schedule({ t0, periodSeconds, count })
   const usdc = usdcAsset(net)
   const S0 = BigInt(startSeq)
@@ -118,15 +117,14 @@ export function buildTransactions({ net, user, channelPub, startSeq, amount, des
     const b = new TransactionBuilder(src, { fee: String(net.baseFee), networkPassphrase: net.passphrase })
       .setMinAccountSequence(S0.toString())
       .setTimebounds(w.minTime, w.maxTime)
-      .addOperation(Operation.pathPaymentStrictSend({
-        source: user,
-        sendAsset: usdc,
-        sendAmount: amount,
-        destination: user,
-        destAsset: sdkAsset(destinationAsset),
-        destMin,
-        path: path.map(sdkAsset),
+    // A single envelope binds all legs to the same sequence, time bounds
+    // and preauthorization. Stellar settles every operation or rolls them all back.
+    for (const leg of basket || [{ amount, destinationAsset, destMin, path }]) {
+      b.addOperation(Operation.pathPaymentStrictSend({
+        source: user, sendAsset: usdc, sendAmount: leg.amount, destination: user,
+        destAsset: sdkAsset(leg.destinationAsset), destMin: leg.destMin, path: leg.path.map(sdkAsset),
       }))
+    }
     if (w.minSeqAge > 0) b.setMinAccountSequenceAge(BigInt(w.minSeqAge))
     const tx = b.build()
     return { ...w, kind: 'buy', seq: tx.sequence, hash: Buffer.from(tx.hash()).toString('hex'), tx }
@@ -179,7 +177,7 @@ export function hashToken(t) { return createHash('sha256').update(t).digest('hex
  * channel-sign every transaction, persist. Returns what the browser needs.
  */
 export async function createDraft(db, params, now = Math.floor(Date.now() / 1000), beforeFunding = null) {
-  const { destinationAsset, net, every, unit, periodSeconds, label, amount, count, ceiling, t0 } = validateParams(params, now)
+  const { allocations, destinationAsset, net, every, unit, periodSeconds, label, amount, count, ceiling, t0 } = validateParams(params, now)
   const clientId = params.draftId
   const clientToken = params.cancelToken
   if ((clientId != null || clientToken != null) &&
@@ -212,13 +210,20 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
   if (!trust) throw new PlanError('user account has no USDC trustline')
   if (trust.is_authorized === false) throw new PlanError('USDC trustline is not authorized')
   if (amountUnits(trust.balance) - amountUnits(trust.selling_liabilities || '0') < amountUnits(amount)) throw new PlanError(`user holds ${trust.balance} USDC, the first purchase needs ${amount}`)
-  if (destinationAsset.issuer && !await loadAccountOrNull(net, destinationAsset.issuer)) throw new PlanError('selected asset issuer does not exist on this network')
-  const route = await quotePurchase(net, amount, destinationAsset, params.destinationAsset == null ? [] : null)
-  if (!route) throw new PlanError('no viable USDC purchase path for the selected asset and amount', 503)
-  const quote = route.amount
-  const destMin = floorFromQuote(quote, ceiling)
-  if (amountUnits(destMin) <= 0n) throw new PlanError('purchase floor rounds to zero; choose a larger amount')
-  requireReceivable(userAcct, destinationAsset, quote)
+  // Ignore any client-provided amounts, paths, quotes and floors.
+  const legs = []
+  for (const leg of allocations || [{ destinationAsset, amount }]) {
+    const asset = leg.destinationAsset
+    if (asset.issuer && !await loadAccountOrNull(net, asset.issuer)) throw new PlanError('selected asset issuer does not exist on this network')
+    const route = await quotePurchase(net, leg.amount, asset, !allocations && params.destinationAsset == null ? [] : null)
+    if (!route) throw new PlanError('no viable USDC purchase path for the selected asset and amount', 503)
+    const destMin = floorFromQuote(route.amount, ceiling)
+    if (amountUnits(destMin) <= 0n) throw new PlanError('purchase floor rounds to zero; choose a larger amount')
+    requireReceivable(userAcct, asset, route.amount)
+    legs.push({ ...leg, path: route.path, quoteAmount: route.amount, destMin })
+  }
+  const basket = allocations ? legs : null
+  const { quoteAmount: quote, destMin, path } = legs[0]
 
   // A pilot address is public information, not proof of wallet ownership.
   // Keep unsigned mainnet exposure to one treasury-funded channel.
@@ -241,7 +246,7 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
   // failed build after funding must not strand an account whose key lived only
   // in this request's memory.
   ins.run(id, net.key, user, channel.publicKey(), channel.secret(), hashToken(cancelToken), amount, `${every} ${unit}`, periodSeconds, count, ceiling, quote, '', t0, now)
-  db.prepare('UPDATE plans SET mode = ?, destination_code = ?, destination_issuer = ?, purchase_path = ? WHERE id = ?').run(mode, destinationAsset.code, destinationAsset.issuer, JSON.stringify(route.path), id)
+  db.prepare('UPDATE plans SET mode = ?, destination_code = ?, destination_issuer = ?, purchase_path = ?, basket = ? WHERE id = ?').run(mode, destinationAsset.code, destinationAsset.issuer, JSON.stringify(path), basket ? JSON.stringify(basket) : null, id)
   let funded = false
   let inTransaction = false
   try {
@@ -252,7 +257,7 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
     const chAcct = await server(net).loadAccount(channel.publicKey())
     const startSeq = chAcct.sequenceNumber()
     const built = buildTransactions({
-      net, user, channelPub: channel.publicKey(), startSeq, amount, destMin, t0, periodSeconds, count, mode, destinationAsset, path: route.path,
+      net, user, channelPub: channel.publicKey(), startSeq, amount, destMin, t0, periodSeconds, count, mode, destinationAsset, path, basket,
     })
     const all = built.merge ? [...built.txs, built.merge] : built.txs
     for (const t of all) t.tx.sign(channel)
@@ -271,7 +276,7 @@ export async function createDraft(db, params, now = Math.floor(Date.now() / 1000
     return {
       id, cancelToken, network: net.key, user, channel: channel.publicKey(),
       amount, period: `${every} ${unit}`, periodLabel: label, periodSeconds, count, ceiling,
-      destinationAsset, path: route.path, quoteAmount: quote, quoteXlm: destinationAsset.issuer ? null : quote, destMin, t0, startSeq,
+      destinationAsset, path, basket, quoteAmount: quote, quoteXlm: destinationAsset.issuer ? null : quote, destMin, t0, startSeq,
       mode, authorization: setup ? { xdr: setup.tx.toXDR(), hash: setup.hash, expiresAt: setup.expiresAt, reserveXlm } : null,
       txs: built.txs.map((t) => ({ idx: t.idx, hash: t.hash, seq: t.seq, minTime: t.minTime, maxTime: t.maxTime, minSeqAge: t.minSeqAge, xdr: t.tx.toXDR() })),
       cleanup: mode === 'single' ? { hash: built.merge.hash, xdr: built.merge.tx.toXDR() } : null,
@@ -397,6 +402,7 @@ export function publicPlan(db, planId, now = Math.floor(Date.now() / 1000)) {
     periodSeconds: plan.period_seconds,
     count: plan.count,
     ceiling: plan.ceiling,
+    basket: plan.basket ? JSON.parse(plan.basket) : null,
     destinationAsset: storedAsset(plan),
     path: storedPath(plan),
     quoteAmount: plan.quote_xlm,
@@ -411,6 +417,7 @@ export function publicPlan(db, planId, now = Math.floor(Date.now() / 1000)) {
     txs: txs.map((t) => ({
       idx: t.idx, kind: t.kind, hash: t.hash, seq: t.seq, minTime: t.min_time, maxTime: t.max_time, minSeqAge: t.min_seq_age,
       destMin: t.dest_min, signed: Boolean(t.signed), status: t.status, note: t.note, resultCode: t.result_code,
+      receipts: t.receipts ? JSON.parse(t.receipts) : null,
       ledger: t.ledger, receivedAmount: t.received_xlm, receivedXlm: plan.destination_issuer ? null : t.received_xlm, executedAt: t.executed_at, attempts: t.attempts,
     })),
   }
@@ -427,6 +434,7 @@ export function exportPlan(db, planId, token) {
   const net = NETWORKS[plan.network]
   return {
     damla: 'plan-export-v1',
+    basket: plan.basket ? JSON.parse(plan.basket) : null,
     destinationAsset: storedAsset(plan),
     path: storedPath(plan),
     network: plan.network,
@@ -463,21 +471,26 @@ export function cancelPlan(db, planId, token, { isSubmitting = () => false, unsi
   return publicPlan(db, planId)
 }
 
-/** Parse the destination amount the user received from a successful path payment result. */
-export function receivedXlm(resultXdrB64) {
+// Never derive receipts from quotes or report partial results. The order of
+// successful strict-send operations matches the order in the authorized XDR.
+export function receivedAmounts(resultXdrB64, expected) {
   try {
     const r = xdr.TransactionResult.fromXDR(resultXdrB64, 'base64')
-    const j = typeof r.toJSON === 'function' ? r.toJSON() : null
-    if (j) {
-      const ops = j.result.tx_success || j.result.tx_fee_bump_inner_success?.result?.result?.tx_success
-      const amt = ops?.[0]?.op_inner?.path_payment_strict_send?.success?.last?.amount
-      return amt != null ? stroopsToAmount(String(amt)) : null
-    }
-    const op = r.result().results()[0].tr().pathPaymentStrictSendResult().success().last()
-    return stroopsToAmount(op.amount().toString())
+    const j = r.toJSON()
+    const ops = j.result.tx_success || j.result.tx_fee_bump_inner_success?.result?.result?.tx_success
+    if (!Array.isArray(ops) || ops.length !== expected) return null
+    return ops.map(op => {
+      const amount = op.op_inner.path_payment_strict_send.success.last.amount
+      if (!/^[1-9]\d*$/.test(String(amount))) throw new Error('invalid receipt')
+      return stroopsToAmount(amount)
+    })
   } catch {
     return null
   }
+}
+
+export function receivedXlm(resultXdrB64) {
+  return receivedAmounts(resultXdrB64, 1)?.[0] ?? null
 }
 
 export { NETWORKS }

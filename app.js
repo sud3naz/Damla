@@ -100,16 +100,65 @@
 
   function destinationAsset() {
     if ($('asset-choice').value === 'native') return { code: 'XLM', issuer: null };
-    var parts = $('asset-identity').value.trim().split(':');
+    return parseIdentity($('asset-identity').value);
+  }
+  function parseIdentity(value) {
+    var parts = value.trim().split(':');
     if (parts.length !== 2 || !/^[a-zA-Z0-9]{1,12}$/.test(parts[0]) || !window.StellarSdk.StrKey.isValidEd25519PublicKey(parts[1] || '')) throw new Error(T('asset.invalid'));
     return { code: parts[0], issuer: parts[1] };
   }
-  function targetCode() { try { return destinationAsset().code; } catch (e) { return '?'; } }
+  function basketSize() {
+    return W.network === 'testnet' ? Number($('basket-size').value) || 1 : 1;
+  }
+  function basketInput() {
+    if (basketSize() === 1) return null;
+    var legs = [];
+    for (var i = 1; i <= basketSize(); i++) {
+      var raw = i > 1 ? $('asset-' + i).value.trim() : '';
+      var destination = i === 1 ? destinationAsset() : raw === 'XLM' ? { code: 'XLM', issuer: null } : parseIdentity(raw);
+      legs.push({ destinationAsset: destination, percent: Number($('share-' + i).value) });
+    }
+    try { return window.damlaReview.allocateBasket(legs, String(amount())); }
+    catch (e) { throw new Error(T('basket.invalid')); }
+  }
+  function targetCode() {
+    try {
+      var legs = basketInput();
+      return legs ? legs.map(function (l) { return l.destinationAsset.code; }).join(' + ') : destinationAsset().code;
+    } catch (e) { return '?'; }
+  }
+  function basketCost(n, size) {
+    return T('basket.cost', { fee: ((n + 1) / 100000).toFixed(7), reserve: (n + 1) / 2, channel: (size / 100000).toFixed(7) });
+  }
+  function basketReview(checked) {
+    var lines = [T('basket.review', { count: checked.count, amount: checked.amount, minutes: checked.periodSeconds / 60,
+      first: new Date(checked.firstTime * 1000).toLocaleString(L.locale) }), checked.user, T('basket.hint')];
+    checked.basket.forEach(function (leg) {
+      var destination = leg.destinationAsset;
+      lines.push('', leg.percent + '% · ' + leg.amount + ' USDC → ' + destination.code, destination.issuer || T('asset.native'),
+        T('asset.quote', { amount: leg.quoteAmount, code: destination.code, floor: leg.floorAmount }),
+        T('asset.route') + ' · ' + ['USDC'].concat(leg.path.map(assetKey), [destination.code]).join(' → '));
+    });
+    lines.push('', basketCost(checked.count, checked.basket.length));
+    return lines.join('\n');
+  }
   function assetKey(a) { return a.issuer ? a.code + ':' + a.issuer : 'native'; }
   function invalidateAsset() { quoteKey = null; state.assetPreview = null; ++quoteVersion; clearTimeout(quoteTimer); }
   function previewAsset(r) {
     var box = $('asset-preview');
     if (!r) { box.textContent = T('asset.checking'); return; }
+    if (r.legs) {
+      box.innerHTML = r.legs.map(function (leg) {
+        var a = leg.destinationAsset;
+        return '<p><b>' + esc(leg.percent + '% · ' + leg.amount + ' USDC → ' + a.code) + '</b></p>' +
+          '<div class="mono asset-issuer">' + esc(a.issuer || T('asset.native')) + '</div>' +
+          (leg.quoteAmount ? '<p>' + esc(T('asset.quote', { amount: leg.quoteAmount, code: a.code, floor: leg.floorAmount })) +
+            '</p><p>' + esc(T('asset.route') + ' · ' + ['USDC'].concat(leg.path.map(function (item) { return item.code; }), [a.code]).join(' → ')) + '</p>' : '') +
+          '<p class="' + (leg.eligible ? 'ok' : 'warn') + '">' + esc(leg.eligible ? T('asset.ready') : T('asset.reason.' + leg.reason)) + '</p>';
+      }).join('<hr>');
+      if (r.insufficient) box.innerHTML += '<p class="warn">' + esc(T('asset.reason.insufficient_usdc')) + '</p>';
+      return;
+    }
     var asset = r.destinationAsset;
     box.innerHTML = asset ? '<b>' + esc(asset.code) + '</b><div class="mono asset-issuer">' + esc(asset.issuer || T('asset.native')) + '</div>' : '';
     var reason = r.reason || (!r.issuerExists ? 'issuer_missing' : 'no_path');
@@ -145,7 +194,7 @@
   }
   function problem() {
     var P = periodS(), n = count(), amt = amount();
-    try { destinationAsset(); } catch (e) { return e.message; }
+    try { destinationAsset(); basketInput(); } catch (e) { return e.message; }
     if (!amt || amt < 1) return T('dyn.amount.min');
     if (W.network === 'mainnet' && state.mainnetPilot && amt > 1) return T('dyn.amount.pilot');
     if (!every()) return T('dyn.cadence.integer');
@@ -161,6 +210,14 @@
 
   function refresh() {
     var amt = amount(), n = count();
+    $('basket-selector').hidden = W.network !== 'testnet';
+    $('basket-options').hidden = basketSize() === 1;
+    $('basket-third').hidden = basketSize() !== 3;
+    if (basketSize() > 1) {
+      try { $('first-asset-label').textContent = '#1 · ' + destinationAsset().code; }
+      catch (e) { $('first-asset-label').textContent = '#1'; }
+      $('basket-cost').textContent = basketCost(n, basketSize());
+    }
     $('total').textContent = (amt * n).toLocaleString(L.locale) + ' USDC';
     $('cadence').textContent = label();
     $('unit').querySelectorAll('option').forEach(function (option) {
@@ -278,7 +335,7 @@
   var quoteKey = null;
   function renderQuote() {
     var amt = amount(), r = state.assetPreview;
-    try { destinationAsset(); previewAsset(r); } catch (e) { $('asset-preview').textContent = e.message; }
+    try { destinationAsset(); basketInput(); previewAsset(r); } catch (e) { $('asset-preview').textContent = e.message; }
     var error = amt < 1 ? T('dyn.amount.min') : W.network === 'mainnet' && state.mainnetPilot && amt > 1 ? T('dyn.amount.pilot') : '';
     if (error) $('asset-preview').textContent = error;
     $('quote').textContent = error || (r && r.quoteAmount && r.floorAmount ? T('asset.quote', {
@@ -288,10 +345,11 @@
 
   function updateQuote() {
     var destination, amt = amount(), network = W.network, address = W.address, ceiling = state.ceiling;
-    try { destination = destinationAsset(); } catch (e) { invalidateAsset(); return; }
+    var legs;
+    try { destination = destinationAsset(); legs = basketInput(); } catch (e) { invalidateAsset(); return; }
     if (amt < 1 || (network === 'mainnet' && state.mainnetPilot && amt > 1)) { invalidateAsset(); return; }
     var asset = assetKey(destination);
-    var key = JSON.stringify([network, address, amt, asset, ceiling]);
+    var key = JSON.stringify([network, address, amt, asset, ceiling, legs]);
     if (key === quoteKey) return;
     quoteKey = key;
     state.assetPreview = null;
@@ -299,10 +357,17 @@
     var version = ++quoteVersion;
     quoteTimer = setTimeout(async function () {
       try {
-        var response = await fetch(API + '/api/quote?network=' + network + '&amount=' + amt + '&asset=' + encodeURIComponent(asset) + '&ceiling=' + ceiling + (address ? '&address=' + address : ''));
-        var r = await response.json();
+        var quotes = await Promise.all((legs || [{ destinationAsset: destination, amount: amt }]).map(async function (leg) {
+          var response = await fetch(API + '/api/quote?network=' + network + '&amount=' + leg.amount + '&asset=' + encodeURIComponent(assetKey(leg.destinationAsset)) + '&ceiling=' + ceiling + (address ? '&address=' + address : ''));
+          var result = await response.json();
+          if (!response.ok || !result.destinationAsset || assetKey(result.destinationAsset) !== assetKey(leg.destinationAsset))
+            throw new Error(T('dyn.api.unavailable'));
+          return Object.assign({}, result, leg);
+        }));
         if (version !== quoteVersion || network !== W.network || address !== W.address) return;
-        state.assetPreview = response.ok ? r : { error: r.error || T('dyn.api.unavailable') };
+        var insufficient = Boolean(state.account && Number(state.account.usdc) < amt);
+        state.assetPreview = legs ? { legs: quotes, insufficient: insufficient,
+          eligible: !insufficient && quotes.every(function (q) { return q.eligible; }) } : quotes[0];
       } catch (e) {
         if (version !== quoteVersion) return;
         state.assetPreview = { error: T('dyn.api.unavailable') };
@@ -323,6 +388,11 @@
     } catch (e) { account = { error: true }; }
     if (version !== accountVersion || address !== W.address || network !== W.network) return;
     state.account = account;
+    if (state.assetPreview && state.assetPreview.legs) {
+      state.assetPreview.insufficient = Number(account.usdc) < amount();
+      state.assetPreview.eligible = !state.assetPreview.insufficient && state.assetPreview.legs.every(function (leg) { return leg.eligible; });
+      renderQuote(); renderNetwork();
+    }
     renderAccount();
   }
 
@@ -418,6 +488,12 @@
       credentials = { id: randomHex(16), cancelToken: randomHex(24), network: network, user: user, createdAt: Date.now() };
       if (!saveScoped(UNSIGNED_KEY, credentials)) throw new Error(T('dyn.action.storage'));
       var body = { destinationAsset: destinationAsset(), network: network, user: user, amount: String(amount()), every: every(), unit: unit(), count: count(), ceiling: state.ceiling, start: startTs(), mode: 'single', draftId: credentials.id, cancelToken: credentials.cancelToken };
+      var legs = basketInput();
+      if (legs) body.basket = legs.map(function (leg) { return { destinationAsset: leg.destinationAsset, percent: leg.percent }; });
+      var formSnapshot = function () {
+        return JSON.stringify([amount(), every(), unit(), count(), state.ceiling, startTs(), destinationAsset(), basketInput()]);
+      };
+      var reviewedInputs = formSnapshot();
       var response = await fetch(API + '/api/plans', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       var draft = await response.json();
       if (!response.ok || draft.error) {
@@ -427,16 +503,27 @@
       if (draft.id !== credentials.id || draft.cancelToken !== credentials.cancelToken) throw new Error(T('dyn.action.badresponse'));
       if (!draft.authorization) throw new Error(T('dyn.action.noauth'));
       setNote(T('dyn.action.check'));
-      var trustedQuote = await window.damlaReview.trustedQuote(body.network, body.amount, body.destinationAsset, draft.path || [], body.user);
-      var checked = window.damlaReview.verifyDraft(draft, body, { quoteAmount: trustedQuote.amount, routeAmount: trustedQuote.routeAmount, path: trustedQuote.path, signerWeight: trustedQuote.signerWeight, now: trustedQuote.now });
+      var checked;
+      if (legs) {
+        var basketQuotes = await Promise.all(legs.map(function (leg, i) {
+          return window.damlaReview.trustedQuote(network, leg.amount, leg.destinationAsset, draft.basket[i].path, i === 0 ? user : null);
+        }));
+        checked = window.damlaReview.verifyDraft(draft, body, { basketQuotes: basketQuotes,
+          signerWeight: basketQuotes[0].signerWeight, now: basketQuotes[0].now });
+      } else {
+        var trustedQuote = await window.damlaReview.trustedQuote(body.network, body.amount, body.destinationAsset, draft.path || [], body.user);
+        checked = window.damlaReview.verifyDraft(draft, body, { quoteAmount: trustedQuote.amount, routeAmount: trustedQuote.routeAmount, path: trustedQuote.path, signerWeight: trustedQuote.signerWeight, now: trustedQuote.now });
+      }
       if (W.address !== body.user || W.network !== body.network) throw new Error(T('asset.walletchanged'));
-      var approved = window.confirm(T('asset.review', {
+      if (formSnapshot() !== reviewedInputs) throw new Error(T('dyn.action.cancelled'));
+      var approved = window.confirm(legs ? basketReview(checked) : T('asset.review', {
         count: checked.count, amount: checked.amount, wallet: checked.user,
         code: checked.destinationAsset.code, issuer: checked.destinationAsset.issuer || T('asset.native'), route: ['USDC'].concat(checked.path.map(function (a) { return a.code; }), [checked.destinationAsset.code]).join(' → '), floor: checked.floorAmount, first: new Date(checked.firstTime * 1000).toLocaleString(L.locale),
         minutes: checked.periodSeconds / 60, reserve: checked.reserveXlm
       }));
       if (!approved) throw new Error(T('dyn.action.cancelled'));
       await checkFreighterNetwork(body.user, body.network);
+      if (formSnapshot() !== reviewedInputs) throw new Error(T('dyn.action.cancelled'));
       setNote(T('dyn.action.sign'));
       var s = await W.api.signTransaction(draft.authorization.xdr, { networkPassphrase: W.passphrase(body.network), address: body.user });
       if (s.error || !s.signedTxXdr) throw new Error(s.error ? (s.error.message || T('dyn.sign.declined')) : T('dyn.sign.noresponse'));
@@ -462,6 +549,15 @@
     box.innerHTML = '<a class="plan-link" href="plans.html">' + esc(T('app.myplans')) + '</a>';
   }
 
+  $('basket-size').addEventListener('change', function () {
+    $('share-1').value = '50';
+    $('share-2').value = basketSize() === 3 ? '30' : '50';
+    $('share-3').value = '20';
+    invalidateAsset(); refresh();
+  });
+  ['asset-2', 'asset-3', 'share-1', 'share-2', 'share-3'].forEach(function (id) {
+    $(id).addEventListener('input', function () { invalidateAsset(); refresh(); });
+  });
   $('asset-choice').addEventListener('change', function () { $('custom-asset').hidden = this.value !== 'custom'; invalidateAsset(); refresh(); });
   $('asset-identity').addEventListener('input', function () { invalidateAsset(); refresh(); });
   ['every', 'count', 'start'].forEach(function (id) { $(id).addEventListener('input', refresh); $(id).addEventListener('change', refresh); });

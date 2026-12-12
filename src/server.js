@@ -1,3 +1,4 @@
+import { portfolio } from './portfolio.js'
 import http from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
@@ -114,7 +115,7 @@ export function testUsdcSendMax(account, quotedXlm, feeStroops) {
   return fromStroops(withSlippage < available ? withSlippage : available)
 }
 
-export function createServer(db, { webRoot, isSubmitting = () => false } = {}) {
+export function createServer(db, { webRoot, telegram, isSubmitting = () => false } = {}) {
   let mainnetDraftInFlight = false
   const inFlightDrafts = new Set()
   async function handle(req, res) {
@@ -241,10 +242,16 @@ export function createServer(db, { webRoot, isSubmitting = () => false } = {}) {
       }
     }
 
-    if (req.method === 'GET' && p === '/api/plans') {
+    if (req.method === 'POST' && p === '/api/telegram') {
+      if (!telegram) throw new PlanError('Telegram unavailable', 503)
+      return json(res, 200, await telegram.handle(await readJson(req, 4096)), origin)
+    }
+
+    if (req.method === 'GET' && (p === '/api/plans' || p === '/api/portfolio')) {
       const net = netFrom(q)
       const user = q.get('user') || ''
       if (!StrKey.isValidEd25519PublicKey(user)) throw new PlanError('bad address')
+      if (p === '/api/portfolio') return json(res, 200, await portfolio(db, net, user), origin)
       const limit = Number(q.get('limit') || 20), offset = Number(q.get('offset') || 0)
       if (!Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isSafeInteger(offset) || offset < 0) throw new PlanError('invalid pagination')
       return json(res, 200, listPlans(db, user, net.key, { limit, offset }), origin)

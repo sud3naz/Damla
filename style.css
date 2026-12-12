@@ -37,3 +37,10 @@
 #plans-list .summary { margin:1rem 0; }
 @media(max-width:700px) { .site-header nav { flex-wrap:wrap; } .wallet-plan { padding:1rem; } .wallet-plan .summary .row { align-items:flex-start; gap:1rem; } }
 @media(max-width:510px) { body[data-title-key="title.plans"] .net-switch, body[data-title-key="title.app"] .net-switch { display:flex; } body[data-title-key="title.plans"] .app-head { flex-wrap:wrap; gap:12px; } }
+
+.positions { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:1rem }
+.positions .summary { min-width:0; margin:0 }
+.positions progress { width:100%; height:8px; accent-color:#357d68 }
+#portfolio .row { flex-wrap:wrap; overflow-wrap:anywhere; gap:.5rem }
+#portfolio .asset-issuer { overflow-wrap:anywhere; margin:.5rem 0 1rem }
+#portfolio .summary { margin-bottom:1rem }

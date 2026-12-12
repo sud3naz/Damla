@@ -2,6 +2,10 @@
 
 **Non-custodial recurring purchases of eligible Stellar assets with USDC. No smart contract. One wallet approval.**
 
+## Month three · testnet
+
+The plan builder supports one asset or a fixed basket of two or three assets. My Plans includes a cost and valuation dashboard, plus optional [Telegram alerts](docs/TELEGRAM.md). See the [verification guide](docs/MONTH-THREE.md) for test coverage, limitations and acceptance steps. Publishing this source does not deploy it.
+
 🌐 **Live (testnet):** [damla.website](https://damla.website) · 📖 **Docs:** [damla.website/docs.html](https://damla.website/docs.html) · ❓ **FAQ:** [damla.website/faq.html](https://damla.website/faq.html) · ✅ **Deployed API proof:** [docs/PROOF-api-asset-testnet.md](docs/PROOF-api-asset-testnet.md)
 
 On 1 December 2026 the frontend and a fresh testnet API were deployed to the

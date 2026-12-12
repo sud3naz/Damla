@@ -9,7 +9,7 @@ import { gzipSync } from 'node:zlib'
 const root = await realpath(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
 const apiFiles = [
   'package.json', 'package-lock.json',
-  'src/assets.js', 'src/config.js', 'src/db.js', 'src/feebump.js', 'src/horizon.js',
+  'src/assets.js', 'src/portfolio.js', 'src/telegram.js', 'src/basket.js', 'src/config.js', 'src/db.js', 'src/feebump.js', 'src/horizon.js',
   'src/main.js', 'src/plan.js', 'src/server.js', 'src/single.js', 'src/trigger.js',
   'deployment/Caddyfile.snippet', 'deployment/damla.service', 'deployment/damla-alert.service', 'deployment/damla-alert.sh',
   'deployment/damla-backup.service', 'deployment/damla-backup.sh', 'deployment/damla-backup.timer',
@@ -18,11 +18,11 @@ const apiFiles = [
 const siteFiles = [
   'api/locale.js', 'app.html', 'app.js', 'config.js', 'docs.html', 'faq.html', 'favicon.svg',
   'i18n-data.js', 'i18n.js', 'index.html', 'plan-view.js', 'plan.html', 'plans-view.js',
-  'plans.html', 'review.js', 'script.js', 'style.css', 'vendor/freighter-api.min.js',
+  'plans.html', 'portfolio.js', 'telegram.js', 'review.js', 'script.js', 'style.css', 'vendor/freighter-api.min.js',
   'vendor/stellar-sdk.LICENSE', 'vendor/stellar-sdk.min.js',
 ]
 const evidenceFiles = [
-  'README.md', 'SECURITY.md', 'deployment/RELEASE-month-two.md',
+  'README.md', 'SECURITY.md', 'docs/MONTH-THREE.md', 'docs/TELEGRAM.md', 'deployment/RELEASE-month-two.md',
   'docs/MONTH-TWO-IMPLEMENTATION.md', 'docs/PROOF-asset-testnet.md',
   'docs/PROOF-api-asset-testnet.md', 'docs/proof-api-asset-testnet.json',
   'docs/proof-asset-testnet.json', 'docs/month-two-asset-preview.jpg',

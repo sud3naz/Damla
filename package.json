@@ -15,6 +15,7 @@
     "proof": "node scripts/proof.mjs",
     "proof:skip": "node scripts/proof-skip.mjs",
     "proof:single": "node scripts/proof-single.mjs",
+    "proof:basket": "node scripts/proof-basket.mjs",
     "proof:asset": "node scripts/proof-asset.mjs"
   },
   "dependencies": {

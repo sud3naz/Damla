@@ -44,7 +44,11 @@
 
   function render(p) {
     var asset = p.destinationAsset || { code: 'XLM', issuer: null };
-    var code = asset.code;
+    var code = p.basket ? p.basket.map(l => l.percent + '% ' + l.destinationAsset.code).join(' + ') : asset.code;
+    function receipts(t) {
+      return p.basket ? p.basket.map((l,i) => esc(t.receipts?.[i] || '—') + ' ' + esc(l.destinationAsset.code)).join('<br>') :
+        num(t.receivedAmount || t.receivedXlm, 4) + ' ' + esc(code);
+    }
     var buys = p.txs.filter(function (t) { return t.kind === 'buy'; });
     var done = buys.filter(function (t) { return t.status === 'success'; }).length;
     var received = buys.reduce(function (s, t) { return s + (Number(t.receivedAmount || t.receivedXlm) || 0); }, 0);
@@ -56,10 +60,15 @@
       + '<div><span class="tag ' + netTag + '">' + esc(T('common.' + netTag)) + '</span> <span class="tag st-' + esc(p.status) + '">' + esc(T('plan.status.' + p.status)) + '</span></div>'
       + '<h1>' + esc(p.amount) + ' USDC → ' + esc(code) + ', ' + cadence(p) + ' × ' + esc(p.count) + '</h1>'
       + '<div class="kv">'
-      + (asset.issuer ? '<div><span>' + esc(T('asset.identity')) + '</span><b class="mono asset-issuer">' + esc(code + ':' + asset.issuer) + '</b></div>' : '')
+      + (asset.issuer && !p.basket ? '<div><span>' + esc(T('asset.identity')) + '</span><b class="mono asset-issuer">' + esc(code + ':' + asset.issuer) + '</b></div>' : '')
       + '<div><span>' + esc(T('plan.bought')) + '</span><b>' + done + ' / ' + esc(p.count) + '</b></div>'
-      + '<div><span>' + esc(T('asset.received', { code: code })) + '</span><b>' + received.toFixed(4) + '</b></div>'
-      + '<div><span>' + esc(T('plan.floor')) + '</span><b>' + num(buys[0] && buys[0].destMin, 4) + ' ' + esc(code) + '</b> <i>' + esc(T('asset.floor.detail', { quote: num(p.quoteAmount || p.quoteXlm, 4), code: code, ceiling: p.ceiling })) + '</i></div>'
+      + (p.basket ? p.basket.map(function (l, i) {
+        var successful = buys.filter(t => t.status === 'success');
+        var total = successful.every(t => t.receipts?.[i]) ? successful.reduce((sum,t) => sum + Number(t.receipts[i]), 0).toFixed(7) : '—';
+        return '<div><span>' + esc(l.percent + '% · ' + l.amount + ' USDC → ' + l.destinationAsset.code) + '</span><b class="mono asset-issuer">' +
+          esc(l.destinationAsset.issuer || T('asset.native')) + '</b><i>' + esc(T('plan.floor') + ' ' + l.destMin + ' · ' + T('asset.received', {code:l.destinationAsset.code}) + ' ' + total) + '</i></div>';
+      }).join('') : '<div><span>' + esc(T('asset.received', { code: code })) + '</span><b>' + received.toFixed(4) + '</b></div>'
+      + '<div><span>' + esc(T('plan.floor')) + '</span><b>' + num(buys[0] && buys[0].destMin, 4) + ' ' + esc(code) + '</b> <i>' + esc(T('asset.floor.detail', { quote: num(p.quoteAmount || p.quoteXlm, 4), code: code, ceiling: p.ceiling })) + '</i></div>')
       + '<div><span>' + esc(T('plan.next')) + '</span><b>' + (next ? (next > now ? esc(T('plan.opens', { date: new Date(next * 1000).toLocaleString(L.locale) })) : esc(T('plan.open'))) : '—') + '</b></div>'
       + '<div><span>' + esc(T('common.wallet')) + '</span><b class="mono">' + esc(p.user) + '</b></div>'
       + '<div><span>' + esc(T('plan.channel')) + '</span><b class="mono"><a href="' + explorer + '/account/' + esc(p.channel) + '" target="_blank" rel="noopener">' + esc(p.channel) + '</a></b> <i>' + esc(T(p.channelKeyDestroyed ? 'plan.key.cleared' : 'plan.key.held')) + '</i></div>'
@@ -70,7 +79,7 @@
       var when = t.status === 'success' ? fmt(t.executedAt) : fmt(t.minTime) + ' → ' + fmt(t.maxTime);
       var link = t.status === 'success' || t.status === 'failed' ? transactionLink(explorer, t) : '';
       var res = t.status === 'success'
-        ? '<b>' + num(t.receivedAmount || t.receivedXlm, 4) + ' ' + esc(code) + '</b> · ' + esc(T('plan.ledger')) + ' ' + esc(t.ledger) + (link ? ' · ' + link : '') + (t.note ? '<br><span class="dim small">' + esc(t.note) + '</span>' : '')
+        ? '<b>' + receipts(t) + '</b> · ' + esc(T('plan.ledger')) + ' ' + esc(t.ledger) + (link ? ' · ' + link : '') + (t.note ? '<br><span class="dim small">' + esc(t.note) + '</span>' : '')
         : esc(t.note || (t.status === 'pending' && t.minTime > now ? T('plan.early', { date: new Date(t.minTime * 1000).toLocaleString(L.locale) }) : '')) + (link ? '<br>' + link : '');
       return '<tr><td>' + esc(t.idx) + '</td><td><span class="pill ' + s[1] + '">' + esc(T('plan.status.' + s[0])) + '</span></td><td>' + when + '</td><td>' + res + '</td></tr>';
     }).join('');

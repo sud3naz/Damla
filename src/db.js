@@ -54,8 +54,10 @@ export function openDb(path) {
     );
   `)
   // additive migrations
+  if (!db.prepare('PRAGMA table_info(txs)').all().some(c => c.name === 'receipts')) db.exec('ALTER TABLE txs ADD COLUMN receipts TEXT')
   const cols = db.prepare('PRAGMA table_info(plans)').all().map((c) => c.name)
   if (!cols.includes('next_check_at')) db.exec('ALTER TABLE plans ADD COLUMN next_check_at INTEGER NOT NULL DEFAULT 0')
+  if (!cols.includes('basket')) db.exec('ALTER TABLE plans ADD COLUMN basket TEXT')
   if (!cols.includes('mode')) db.exec("ALTER TABLE plans ADD COLUMN mode TEXT NOT NULL DEFAULT 'individual'")
   if (!cols.includes('setup_hash')) db.exec('ALTER TABLE plans ADD COLUMN setup_hash TEXT')
   if (!cols.includes('setup_xdr')) db.exec('ALTER TABLE plans ADD COLUMN setup_xdr TEXT')

@@ -72,3 +72,10 @@ export function spendCheck(account, net, amount) {
     return { spendable: false, reason: 'insufficient_usdc' }
   return { spendable: true, reason: null }
 }
+
+export function stroopsToAmount(stroops) {
+  const s = BigInt(stroops)
+  const whole = s / 10000000n
+  const frac = (s % 10000000n).toString().padStart(7, '0')
+  return `${whole}.${frac}`
+}
