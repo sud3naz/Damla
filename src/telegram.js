@@ -1,9 +1,10 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { Keypair, StrKey } from '@stellar/stellar-sdk'
 import { NETWORKS } from './config.js'
 import { loadAccountOrNull } from './horizon.js'
 import { PlanError, publicPlan } from './plan.js'
 
+const digest = value => createHash('sha256').update(value).digest('hex')
 const nonce = () => randomBytes(18).toString('base64url')
 const denied = () => { throw new PlanError('Invalid or expired Telegram verification', 403) }
 
@@ -61,6 +62,10 @@ export function createTelegram(db, {
   }
   db.exec(`
     CREATE TABLE IF NOT EXISTS tg_links(wallet TEXT PRIMARY KEY, chat TEXT UNIQUE NOT NULL);
+    CREATE TABLE IF NOT EXISTS tg_receipts(
+      wallet TEXT PRIMARY KEY REFERENCES tg_links(wallet) ON DELETE CASCADE,
+      digest TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS tg_outbox(
       wallet TEXT REFERENCES tg_links(wallet) ON DELETE CASCADE,
       event TEXT NOT NULL, attempts INTEGER DEFAULT 0, due INTEGER,
@@ -101,15 +106,30 @@ export function createTelegram(db, {
     if (body.action === 'config') return { bot }
     const { action, user, choice, code, signature, challenge } = body
     if (typeof user !== 'string' || !StrKey.isValidEd25519PublicKey(user)) denied()
+    if (action === 'status') {
+      const receipt = db.prepare('SELECT digest FROM tg_receipts WHERE wallet=?').get(user)
+      return { enabled: !!receipt && typeof body.receipt === 'string' && digest(body.receipt) === receipt.digest }
+    }
+    if (action === 'begin') {
+      if (codes.size >= 2048) throw new PlanError('Try again later', 429)
+      const start = nonce(), secret = nonce()
+      codes.set(secret, { user, start, expires: now() + 300 })
+      return { start, secret }
+    }
+    if (action === 'wait') {
+      const pair = codes.get(code)
+      if (!pair || pair.user !== user) denied()
+      return { ready: !!pair.chat }
+    }
     if (action === 'challenge') {
       if (!['enable', 'disable'].includes(choice)) denied()
       if (challenges.size >= 2048) throw new PlanError('Try again later', 429)
       const pair = choice === 'enable' ? codes.get(code) : null
-      if (choice === 'enable' && !pair) denied()
+      if (choice === 'enable' && (!pair?.chat || pair.user !== user)) denied()
       const id = nonce(), expires = now() + 180
-      const message = ['damla.website', 'Stellar testnet', user, choice + ' Telegram notifications', pair?.chat || '-', id, expires].join('\n')
+      const message = ['damla.website', 'Stellar testnet', user, choice + ' Telegram notifications', pair?.reference || '-', id, expires].join('\n')
       challenges.set(id, { user, expires, message, pair, code })
-      return { challenge: id, expires, chat: pair?.chat || '-', message }
+      return { challenge: id, expires, reference: pair?.reference || '-', message }
     }
     const item = challenges.get(challenge)
     if (action !== 'verify' || !item || item.verifying || user !== item.user || typeof signature !== 'string') denied()
@@ -124,19 +144,24 @@ export function createTelegram(db, {
     // Invalidate sibling requests, including proofs waiting on Horizon.
     for (const [id, pending] of challenges) if (pending.user === user) challenges.delete(id)
     if (!item.pair) {
+      for (const [key, row] of codes) if (row.user === user) codes.delete(key)
       remove.run(user)
       return { enabled: false }
     }
-    codes.delete(item.code)
     const chat = item.pair.chat
+    const existing = db.prepare('SELECT wallet FROM tg_links WHERE chat=?').get(chat)
+    if (existing && existing.wallet !== user) denied()
+    const receipt = nonce()
+    for (const [key, row] of codes) if (row.user === user || row.chat === chat) codes.delete(key)
     db.exec('BEGIN IMMEDIATE')
     try {
       db.prepare('DELETE FROM tg_links WHERE wallet=? OR chat=?').run(user, chat)
       db.prepare('INSERT INTO tg_links VALUES(?,?)').run(user, chat)
+      db.prepare('INSERT INTO tg_receipts VALUES(?,?)').run(user, digest(receipt))
       scan(user, true) // never send past purchases to a newly linked chat
       db.exec('COMMIT')
     } catch (e) { db.exec('ROLLBACK'); throw e }
-    return { enabled: true }
+    return { enabled: true, receipt }
   }
 
   const send = (chat, text) => transport('sendMessage', { chat_id: chat, text, link_preview_options: { is_disabled: true } })
@@ -148,16 +173,34 @@ export function createTelegram(db, {
       db.prepare('UPDATE tg_cursor SET offset=? WHERE id=1').run(update.update_id + 1)
       const msg = update.message
       if (msg?.chat?.type !== 'private' || !Number.isSafeInteger(msg.from?.id) || msg.from.id !== msg.chat.id || msg.from.is_bot) continue
-      if (!['/start', '/stop'].includes(msg.text) || msg.date < now() - 300) continue
+      if (!Number.isSafeInteger(msg.date) || (msg.text !== '/stop' && msg.date < now() - 300) || typeof msg.text !== 'string') continue
       const chat = String(msg.chat.id)
-      for (const [key, row] of codes) if (row.chat === chat) codes.delete(key)
       if (msg.text === '/stop') {
+        for (const [key, row] of codes) if (row.chat === chat) codes.delete(key)
         db.prepare('DELETE FROM tg_links WHERE chat=?').run(chat)
         await send(chat, 'Damla testnet alerts disabled.')
-      } else if (codes.size < 2048) {
-        const code = nonce()
-        codes.set(code, { chat, expires: now() + 300 })
-        await send(chat, 'Damla TESTNET · chat ' + chat + '\nPaste this private code only in My Plans on damla.website. Expires in 5 minutes. Linking replaces any previous wallet for this chat. Send /stop to unlink.\n' + code)
+      } else if (['/plans', '/start', '/help'].includes(msg.text)) {
+        await send(chat, 'Open My Plans and select Connect Telegram. Use only a link you generated yourself. Send /stop to disconnect.\nhttps://damla.website/plans.html')
+      } else {
+        const start = /^\/start ([A-Za-z0-9_-]{24})$/.exec(msg.text)?.[1]
+        if (!start) continue
+        prune()
+        const pair = [...codes.values()].find(row => row.start === start)
+        if (!pair) {
+          await send(chat, 'Link invalid or already used. Restart from My Plans on damla.website.')
+          continue
+        }
+        delete pair.start
+        const old = db.prepare('SELECT wallet FROM tg_links WHERE chat=?').get(chat)
+        if (old && old.wallet !== pair.user) {
+          await send(chat, 'Already linked to another wallet. Send /stop before starting again.')
+          continue
+        }
+        for (const [key, row] of codes) if (row.chat === chat) codes.delete(key)
+        // A forwarded start link must never disclose the recipient's Telegram ID to its creator.
+        pair.reference = randomBytes(5).toString('hex').toUpperCase()
+        const result = await send(chat, 'Damla TESTNET · ' + pair.reference + '\nWallet ' + pair.user.slice(0,6) + '…' + pair.user.slice(-6) + '\nReturn to your Damla tab and compare this reference in Freighter. If you did not request this, send /stop.')
+        if (result?.ok) pair.chat = chat
       }
     }
   }

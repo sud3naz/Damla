@@ -26,9 +26,11 @@ function fixture(t) {
     updates.push({ update_id: 42, message: { date: time, chat: { id: 457, type }, from: { id: 457 }, text } })
   }
   async function pair() {
-    command('/start')
+    const {start, secret} = await tg.handle({ network, user, action: 'begin' })
+    command('/start ' + start)
     await tg.tick()
-    return messages.pop().text.split('\n').at(-1)
+    assert.match(messages.pop().text, /Freighter/)
+    return secret
   }
   const challenge = (code, choice = 'enable') => tg.handle({ network, user, action: 'challenge', code, choice })
   function verify(c, signer = key) {
@@ -141,7 +143,7 @@ test('Telegram UI checks intent before asking the wallet and connects through th
   const f = fixture(t)
   const nodes = []
   function element(tag) {
-    const el = { tag, append() {}, replaceChildren() {}, setAttribute() {} }
+    const el = { tag, append() {}, replaceChildren() {}, setAttribute() {}, removeAttribute() {} }
     nodes.push(el)
     return el
   }
@@ -156,23 +158,117 @@ test('Telegram UI checks intent before asking the wallet and connects through th
   }
   async function fetch(url, options) {
     assert.equal(url, '/api/telegram')
-    const result = await f.tg.handle(JSON.parse(options.body))
+    const body = JSON.parse(options.body)
+    if (body.action === 'wait') {
+      const url = new URL(opened)
+      assert.equal(url.origin + url.pathname, 'https://t.me/DamlaTestBot')
+      assert.ok(!opened.includes(body.code) && !opened.includes(f.user))
+      f.command('/start ' + url.searchParams.get('start'))
+      await f.tg.tick()
+    }
+    const result = await f.tg.handle(body)
     if (altered && result.message) result.message += ' altered'
     return { ok: true, json: async () => result }
   }
-  const window = { damlaWallet: wallet, damlaI18n: { language: 'en' } }
-  runInNewContext(readFileSync(new URL('../telegram.js', import.meta.url), 'utf8'), { document, window, fetch, AbortSignal })
+  let opened
+  const window = { open: () => ({ location: { replace(url) { opened = url } } }), damlaWallet: wallet, damlaI18n: { language: 'en' } }
+  runInNewContext(readFileSync(new URL('../telegram.js', import.meta.url), 'utf8'), { document, window, fetch, AbortSignal, clearTimeout, setTimeout })
   await new Promise(resolve => setImmediate(resolve))
-  const input = nodes.find(el => el.tag === 'input')
-  const enable = nodes.find(el => el.textContent === 'Enable')
-  const code = await f.pair()
-  input.value = code
+  const enable = nodes.find(el => el.textContent === 'Connect Telegram')
+  assert.ok(!nodes.some(el => el.tag === 'input'))
   await enable.onclick()
   assert.equal(signatures, 0)
   altered = false
-  input.value = code
   await enable.onclick()
   assert.equal(signatures, 1)
   assert.equal(f.db.prepare('SELECT wallet FROM tg_links').get().wallet, f.user)
-  assert.equal(input.value, '')
+  assert.ok(nodes.some(el => el.textContent === 'Connected'))
+  await nodes.find(el => el.textContent === 'Disconnect Telegram').onclick()
+  assert.equal(f.db.prepare('SELECT wallet FROM tg_links').get(), undefined)
+})
+
+test('deep link and browser secret are separate, single use, wallet-bound and time limited', async t => {
+  const f = fixture(t)
+  const call = (action, body = {}) => f.tg.handle({ network, user: f.user, action, ...body })
+  const {start, secret} = await call('begin')
+  assert.notEqual(start, secret)
+  assert.deepEqual(await call('wait', {code:secret}), {ready:false})
+  await assert.rejects(f.challenge(secret), /verification/)
+  f.command('/start ' + start, 'group')
+  await f.tg.tick()
+  assert.equal(f.messages.length, 0)
+  f.command('/start ' + start)
+  await f.tg.tick()
+  assert.equal((await call('wait', {code:secret})).ready, true)
+  await assert.rejects(call('wait',{code:start}), /verification/)
+  await assert.rejects(call('wait',{code:secret,user:Keypair.random().publicKey()}), /verification/)
+  f.command('/start ' + start)
+  await f.tg.tick()
+  assert.match(f.messages.at(-1).text,/already used/)
+  const { receipt } = await f.verify(await f.challenge(secret))
+  await assert.rejects(call('wait', {code:secret}), /verification/)
+  assert.deepEqual(await call('status', {receipt}), {enabled:true})
+  assert.deepEqual(await call('status', {receipt:start}), {enabled:false})
+  f.command('/stop')
+  await f.tg.tick()
+  assert.deepEqual(await call('status', {receipt}), {enabled:false})
+  const stale = await call('begin')
+  f.advance(301)
+  f.command('/start ' + stale.start)
+  await f.tg.tick()
+  await assert.rejects(f.challenge(stale.secret), /verification/)
+})
+
+test('the bot and signature share a pairing reference without disclosing the Telegram ID', async t => {
+  const f = fixture(t)
+  const { start, secret } = await f.tg.handle({ network, user: f.user, action: 'begin' })
+  f.command('/start ' + start)
+  await f.tg.tick()
+  const c = await f.challenge(secret)
+  assert.match(c.reference, /^[A-F0-9]{10}$/)
+  assert.ok(f.messages.at(-1).text.includes(c.reference))
+  assert.ok(c.message.split('\n').includes(c.reference))
+  assert.ok(!c.message.split('\n').includes('457'))
+  assert.equal(c.chat, undefined)
+})
+
+test('the post-plan prompt is optional and only appears for the matching testnet wallet', async t => {
+  const { readFileSync } = await import('node:fs')
+  const { runInNewContext } = await import('node:vm')
+  const f = fixture(t)
+  const handlers = {}, nodes = []
+  const root = { dataset: {plan:'yes'}, append() {}, replaceChildren() { nodes.length = 0 } }
+  const document = {
+    getElementById: () => root,
+    createElement(tag) {
+      const el = { tag, append() {}, setAttribute() {}, removeAttribute() {} }
+      nodes.push(el)
+      return el
+    },
+    addEventListener(name, fn) { handlers[name] = fn }
+  }
+  const wallet = { address: f.user, network, apiBase: '' }
+  const window = { damlaWallet: wallet, damlaI18n: {language:'tr'} }
+  const fetch = async (_, options) => ({ ok:true, json: () => f.tg.handle(JSON.parse(options.body)) })
+  runInNewContext(readFileSync(new URL('../telegram.js', import.meta.url), 'utf8'), { document, window, fetch, AbortSignal, clearTimeout, setTimeout })
+  handlers['damla:plan-owner']({detail:Keypair.random().publicKey()})
+  assert.equal(nodes.length, 0)
+  handlers['damla:plan-owner']({detail:f.user})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(nodes.some(el => el.textContent === 'Telegram’a bağlan'))
+  nodes.find(el => el.textContent === 'Daha sonra').onclick()
+  await handlers['damla:language']()
+  assert.equal(nodes.length, 0)
+})
+
+test('a delayed stop still clears the subscription before queued notifications run', async t => {
+  const f = fixture(t)
+  await f.verify(await f.challenge(await f.pair()))
+  f.command('/stop')
+  f.advance(600)
+  f.plan('delayed', network, 'success')
+  await f.tg.tick()
+  assert.equal(f.messages.length, 1)
+  assert.match(f.messages[0].text, /disabled/)
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM tg_links').get().n, 0)
 })

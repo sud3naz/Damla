@@ -32,6 +32,9 @@
     try { p = await fetch(API + '/api/plans/' + id).then(function (x) { return x.json(); }); } catch (e) { $('plan').innerHTML = '<p class="warn">' + esc(T('dyn.api.unavailable')) + '</p>'; return; }
     if (p.error) { $('plan').innerHTML = '<p class="warn">' + esc(/not found/i.test(p.error) ? T('plan.notfound') : T('dyn.api.unavailable')) + '</p>'; return; }
     if (p.status === 'building') { $('plan').innerHTML = '<p class="dim">' + esc(T('plan.loading')) + '</p>'; return; }
+    if (mine && !currentPlan && p.network === 'testnet') {
+      document.dispatchEvent(new CustomEvent('damla:plan-owner', { detail: p.user }));
+    }
     currentPlan = p;
     render(p);
   }

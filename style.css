@@ -44,3 +44,8 @@
 #portfolio .row { flex-wrap:wrap; overflow-wrap:anywhere; gap:.5rem }
 #portfolio .asset-issuer { overflow-wrap:anywhere; margin:.5rem 0 1rem }
 #portfolio .summary { margin-bottom:1rem }
+.tg-panel [hidden] { display:none !important; }
+.tg-panel h2 { font-size:1.3rem; margin:0; }
+.tg-panel small { color:var(--muted); }
+.tg-panel .actions { display:flex; flex-wrap:wrap; gap:.8rem; align-items:center; }
+.tg-panel [role=status]:empty { display:none; }
