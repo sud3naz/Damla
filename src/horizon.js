@@ -4,6 +4,11 @@ import { amountUnits, assetId, parseAsset } from './assets.js'
 
 const servers = new Map()
 
+// Only bound idempotent reads here. Never replay a submission on a read timeout.
+function readHorizon(url) {
+  return fetch(url, { signal: AbortSignal.timeout(6500), redirect: 'error' })
+}
+
 export function server(net) {
   if (!servers.has(net.key)) servers.set(net.key, new Horizon.Server(net.horizon))
   return servers.get(net.key)
@@ -34,7 +39,7 @@ export async function loadAccountOrNull(net, publicKey) {
 /** Resolve a submitted inner transaction hash, including fee-bumped envelopes. */
 export async function transactionOrNull(net, hash) {
   return withRetry(async () => {
-    const response = await fetch(new URL(`/transactions/${encodeURIComponent(hash)}`, net.horizon))
+    const response = await readHorizon(new URL(`/transactions/${encodeURIComponent(hash)}`, net.horizon))
     if (response.status === 404) return null
     if (!response.ok) {
       const error = new Error(`horizon transaction lookup ${response.status}`)
@@ -71,8 +76,8 @@ export async function quotePurchase(net, amount, destination = 'native', fixedPa
   u.searchParams.set('source_asset_issuer', net.usdc.issuer)
   u.searchParams.set('source_amount', amount)
   u.searchParams.set('destination_assets', assetId(asset))
-  let res = await fetch(u)
-  if (res.status === 429) { await new Promise((r) => setTimeout(r, 2500)); res = await fetch(u) }
+  let res = await readHorizon(u)
+  if (res.status === 429) { await new Promise((r) => setTimeout(r, 2500)); res = await readHorizon(u) }
   if (!res.ok) { const e = new Error(`horizon paths ${res.status}`); e.response = { status: res.status }; throw e }
   const data = await res.json()
   const routes = []
@@ -100,8 +105,8 @@ export async function quoteStrictReceive(net, amount) {
   u.searchParams.set('destination_asset_code', net.usdc.code)
   u.searchParams.set('destination_asset_issuer', net.usdc.issuer)
   u.searchParams.set('destination_amount', amount)
-  let res = await fetch(u)
-  if (res.status === 429) { await new Promise((r) => setTimeout(r, 2500)); res = await fetch(u) }
+  let res = await readHorizon(u)
+  if (res.status === 429) { await new Promise((r) => setTimeout(r, 2500)); res = await readHorizon(u) }
   if (!res.ok) { const e = new Error(`horizon paths ${res.status}`); e.response = { status: res.status }; throw e }
   const data = await res.json()
   const direct = data._embedded.records.find((r) => r.path.length === 0)

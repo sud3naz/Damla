@@ -66,13 +66,15 @@ test('one approval, blocked second leg, expired window, atomic execution, later 
     { asset_code: net.usdc.code, asset_issuer: net.usdc.issuer, balance: '100' },
     { asset_code: token.code, asset_issuer: token.issuer, balance: '0', limit: '100' },
   ]
-  let secondQuote = null, funded = 0
+  let secondQuote = null, funded = 0, unavailable = false
   t.mock.method(api, 'loadAccount', async address => address === intent.user ? account : new Account(address, '1000'))
-  t.mock.method(globalThis, 'fetch', async input => {
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
     const url = new URL(input)
     if (url.hostname === 'friendbot.stellar.org') { funded++; return new Response('ok') }
     if (url.pathname.startsWith('/transactions/')) return new Response(null, { status: 404 })
     assert.equal(url.pathname, '/paths/strict-send')
+    assert.ok(options.signal instanceof AbortSignal)
+    if (unavailable) throw new DOMException('timed out', 'TimeoutError')
     const native = url.searchParams.get('destination_assets') === 'native'
     assert.equal(url.searchParams.get('source_amount'), native ? '3.0000000' : '2.0000001')
     const value = native ? '3' : secondQuote
@@ -98,6 +100,12 @@ test('one approval, blocked second leg, expired window, atomic execution, later 
   await authorizeSingle(db, draft.id, setup.toXDR())
   let now = draft.t0 + 7
   const trigger = createTrigger(db, { now: () => now, log() {} })
+  unavailable = true
+  await trigger.tick()
+  assert.equal(submissions.length, 1)
+  assert.equal(publicPlan(db, draft.id).txs[0].status, 'pending')
+  unavailable = false
+  now += 10
   secondQuote = '1'
   await trigger.tick()
   assert.equal(submissions.length, 1)
