@@ -1,5 +1,9 @@
 # Damla · month three verification
 
+[Verified testnet run and portfolio snapshot](PROOF-basket-testnet.md)
+
+After one deliberate failure, three scheduled transactions acquired a total of 27.1418466 XLM and 6 synthetic DMLA for 6 test USDC. The channel was closed and no pre-authorizations remained. DMLA had no reverse quote, so the combined valuation and profit were withheld. The run began before the read timeout change below. The timeout behavior was tested separately offline.
+
 ## Reproduce
 
 Use Node 24, run `npm ci` and `npm test`. For an isolated local demo, run

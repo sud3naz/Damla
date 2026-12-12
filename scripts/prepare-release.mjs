@@ -22,7 +22,7 @@ const siteFiles = [
   'vendor/stellar-sdk.LICENSE', 'vendor/stellar-sdk.min.js',
 ]
 const evidenceFiles = [
-  'README.md', 'SECURITY.md', 'docs/MONTH-THREE.md', 'docs/TELEGRAM.md', 'deployment/RELEASE-month-two.md',
+  'README.md', 'SECURITY.md', 'docs/MONTH-THREE.md', 'docs/PROOF-basket-testnet.md', 'docs/TELEGRAM.md', 'deployment/RELEASE-month-two.md',
   'docs/MONTH-TWO-IMPLEMENTATION.md', 'docs/PROOF-asset-testnet.md',
   'docs/PROOF-api-asset-testnet.md', 'docs/proof-api-asset-testnet.json',
   'docs/proof-asset-testnet.json', 'docs/month-two-asset-preview.jpg',
