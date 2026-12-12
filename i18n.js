@@ -72,6 +72,27 @@
 
   document.addEventListener('DOMContentLoaded', function () {
     apply();
+    var nav = document.querySelector('.site-header nav');
+    if (nav) {
+      var menu = document.createElement('button');
+      menu.className = 'menu-toggle';
+      menu.type = 'button';
+      nav.id = 'navigation';
+      menu.dataset.i18nAria = 'nav.main';
+      menu.setAttribute('aria-label', t('nav.main'));
+      menu.setAttribute('aria-controls', nav.id);
+      function toggle(open) {
+        nav.classList.toggle('expanded', open);
+        menu.setAttribute('aria-expanded', String(open));
+      }
+      toggle(false);
+      menu.onclick = function () { toggle(!nav.classList.contains('expanded')); };
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && nav.classList.contains('expanded')) { toggle(false); menu.focus(); }
+      });
+      nav.before(menu);
+      nav.parentElement.classList.add('collapsible');
+    }
     var picker = document.getElementById('language-select');
     if (picker) picker.addEventListener('change', function () { setLanguage(picker.value, true); });
   });

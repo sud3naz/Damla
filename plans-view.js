@@ -31,6 +31,20 @@
     return '<a id="tx-' + row + '" data-plan-focus="tx-' + row + '" href="' + explorer + '/tx/' + hash + '" target="_blank" rel="noopener">' + esc(T('plans.transaction')) + '</a>';
   }
 
+  function spendChart(buys, amount) {
+    var settled = buys.filter(function (tx) {
+      return ['success', 'failed', 'expired', 'superseded', 'skipped'].includes(tx.status);
+    }).sort(function (a, b) { return a.idx - b.idx; });
+    var total = settled.filter(function (tx) { return tx.status === 'success'; }).length;
+    if (!total || !Number.isFinite(Number(amount))) return '';
+    var paid = 0;
+    var bars = settled.map(function (tx) {
+      if (tx.status === 'success') paid++;
+      var label = '#' + tx.idx + ' · ' + (paid * Number(amount)).toLocaleString(L.locale, { maximumFractionDigits: 7 }) + ' USDC';
+      return '<button type="button" aria-label="' + esc(label) + '"><span style="height:' + (100 * paid / total) + '%"><i></i></span></button>';
+    });
+    return '<div class="spend"><small>' + esc(T('pd.spent')) + ' · ' + esc((total * Number(amount)).toLocaleString(L.locale, {maximumFractionDigits:7})) + ' USDC</small><div class="tower">' + bars.join('') + '</div></div>';
+  }
   function render() {
     document.getElementById('plans-wallet').textContent = W.address || '';
     var message = error ? T(error) : busy && !plans.length ? T('plans.loading') : '';
@@ -54,6 +68,7 @@
       }).join('');
       return '<article class="card wallet-plan"><div class="wallet-plan-head"><h2><a id="plan-' + p.id + '" data-plan-focus="plan-' + p.id + '" href="plan.html?id=' + p.id + '">' + esc(p.amount) + ' USDC → ' + esc(p.basket ? p.basket.map(l => l.percent + '% ' + l.destinationAsset.code).join(' + ') : asset.code) + '</a></h2><span class="pill">' + esc(T('plan.status.' + p.status)) + '</span></div>'
         + (p.basket ? p.basket.map(l => '<p class="mono asset-issuer">' + esc(l.destinationAsset.code + ' · ' + (l.destinationAsset.issuer || T('asset.native'))) + '</p>').join('') : asset.issuer ? '<p class="mono asset-issuer">' + esc(asset.issuer) + '</p>' : '')
+        + spendChart(buys, p.amount)
         + '<div class="summary"><div class="row"><span>' + esc(T('plan.next')) + '</span><b>' + esc(date(p.nextPurchaseAt)) + '</b></div><div class="row"><span>' + esc(T('plans.progress')) + '</span><b>' + esc(T('plans.counts', { completed: p.completedCount, skipped: p.skippedCount, failed: p.failedCount })) + '</b></div></div>'
         + '<details id="history-' + p.id + '" data-plan-history="' + p.id + '"><summary id="summary-' + p.id + '" data-plan-focus="summary-' + p.id + '">' + esc(T('plans.history')) + '</summary><div class="table-scroll"><table class="txs"><thead><tr><th scope="col">#</th><th scope="col">' + esc(T('plan.col.status')) + '</th><th scope="col">' + esc(T('plan.col.window')) + '</th><th scope="col">' + esc(T('plan.col.result')) + '</th></tr></thead><tbody>' + history + '</tbody></table></div></details></article>';
     }).join(''));

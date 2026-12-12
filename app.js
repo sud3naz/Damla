@@ -293,6 +293,10 @@
       '<li><span class="k">3</span><div>' + esc(T('asset.run', { code: targetCode() })) + '</div></li>'
     ].join('');
     var t0 = firstTs();
+    if (window.damlaProjection) window.damlaProjection({
+      amount: amount(), count: n, start: t0, period: P, legs: basketSize(),
+      invalid: Boolean(problem()), pilot: W.network === 'mainnet' && state.mainnetPilot, format: fmtDate
+    });
     var rows = [];
     if (!P || n < 2) { sc.innerHTML = '<li class="more">' + esc(problem() || '') + '</li>'; renderStepper(); return; }
     var show = Math.min(n, 5);
@@ -549,6 +553,21 @@
     box.innerHTML = '<a class="plan-link" href="plans.html">' + esc(T('app.myplans')) + '</a>';
   }
 
+  if (window.damlaProjection) $('reset-plan').addEventListener('click', function () {
+    if (state.busy) return;
+    ['amount', 'every', 'count', 'start', 'asset-identity', 'asset-2', 'asset-3'].forEach(function (id) {
+      $(id).value = $(id).defaultValue;
+    });
+    $('unit').value = 'weeks';
+    $('asset-choice').value = 'native';
+    $('custom-asset').hidden = true;
+    $('basket-size').value = '1';
+    state.ceiling = 25;
+    select('ceiling', 's', 25);
+    $('ceil-label').textContent = '25%';
+    pilotDefaults();
+    invalidateAsset(); refresh(); renderAccount();
+  });
   $('basket-size').addEventListener('change', function () {
     $('share-1').value = '50';
     $('share-2').value = basketSize() === 3 ? '30' : '50';

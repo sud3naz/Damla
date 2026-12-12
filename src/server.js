@@ -17,7 +17,7 @@ const SECURITY_HEADERS = {
   'strict-transport-security': 'max-age=31536000',
   'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
 }
-const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.md': 'text/plain; charset=utf-8' }
+const MIME = { '.woff2': 'font/woff2', '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.md': 'text/plain; charset=utf-8' }
 
 function json(res, status, body, origin) {
   const h = { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS }
@@ -316,7 +316,7 @@ export function createServer(db, { webRoot, telegram, isSubmitting = () => false
   async function serveStatic(res, pathname) {
     let file = normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.[/\\])+/, '')
     // only the public site: top-level pages/assets and vendor/, never dotfiles, src/, scripts/, tests/, db files
-    if (!/^\/(vendor\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*\.(html|css|js|svg|png|md)$/.test(file)) { res.writeHead(404); return res.end('not found') }
+    if (!/^\/vendor\/[a-z0-9-]+\.woff2$/.test(file) && !/^\/(vendor\/)?[A-Za-z0-9_][A-Za-z0-9_.-]*\.(html|css|js|svg|png|md)$/.test(file)) { res.writeHead(404); return res.end('not found') }
     const full = join(webRoot, file)
     if (!full.startsWith(webRoot)) { res.writeHead(403); return res.end() }
     try {

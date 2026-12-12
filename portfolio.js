@@ -38,6 +38,25 @@
     metric(summary,l[1],cash(data.cost))
     metric(summary,l[2],cash(data.value))
     metric(summary,l[3],cash(data.profit))
+    if (data.assets.length && data.cost > 0) {
+      const colors = ['#5486ff','#6ce9fc','#ffbe76','#74efbd','#b3baf9']
+      const breakdown = add(panel, 'div', '', 'cost-mix')
+      let offset = 0
+      const gradient = data.assets.map((asset,i) => {
+        const start = offset
+        offset += Number(asset.costPercent)
+        return colors[i % colors.length] + ' ' + start + '% ' + offset + '%'
+      })
+      const ring = add(breakdown,'div','USDC','cost-ring')
+      ring.style.setProperty('--mix','conic-gradient(' + gradient.join(',') + ')')
+      const legend = add(breakdown, 'div', '', 'cost-legend')
+      add(legend, 'small', l[6])
+      data.assets.forEach((asset, i) => {
+        const item = add(legend, 'div', '', 'row')
+        add(item, 'span', asset.asset.code).style.borderLeft = '4px solid ' + colors[i % colors.length]
+        add(item, 'b', fmt(asset.costPercent) + '%')
+      })
+    }
     const grid = add(panel,'div','','positions')
     for (const p of data.assets) {
       const card = add(grid,'article','','summary')

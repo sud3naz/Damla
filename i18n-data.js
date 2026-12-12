@@ -1,6 +1,13 @@
 // Copy is kept in one table so every interface string has all five translations.
 window.DAMLA_TRANSLATIONS = (function () {
   var rows = [
+    ['pd.spent','Cumulative spend','Toplam harcama','Dépenses cumulées','Gasto acumulado','Gesamtausgaben'],
+    ["pd.first", "Invest on", "Yatırımın", "Investir en", "Invierte en", "Anlegen mit"],
+    ["pd.second", "autopilot.", "otomatikte.", "pilote automatique.", "piloto automático.", "Autopilot."],
+    ["pd.strap", "Recurring investments on Stellar", "Stellar’da düzenli yatırım", "Investir régulièrement sur Stellar", "Inversión periódica en Stellar", "Regelmäßig auf Stellar anlegen"],
+    ["pd.example", "Example basket", "Örnek sepet", "Panier exemple", "Cesta de ejemplo", "Beispielkorb"],
+    ["pd.reset", "Reset", "Sıfırla", "Réinitialiser", "Restablecer", "Zurücksetzen"],
+    ["pd.basket", "Basket", "Sepet", "Panier", "Cesta", "Korb"],
     ['basket.strategy','Purchase strategy','Alım stratejisi','Stratégie d’achat','Estrategia de compra','Kaufstrategie'],
     ['basket.single','One asset','Tek varlık','Un actif','Un activo','Ein Asset'],
     ['basket.two','Basket · 2 assets','Sepet · 2 varlık','Panier · 2 actifs','Cesta · 2 activos','Korb · 2 Assets'],

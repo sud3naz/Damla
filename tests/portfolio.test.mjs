@@ -81,7 +81,7 @@ test('portfolio UI drops late data after reconnect and distinguishes missing quo
     getElementById: () => root,
     addEventListener(name, fn) { handlers[name] = fn },
     createElement(tag) {
-      const node = { tag, append() {}, setAttribute() {} }
+      const node = { tag, append() {}, setAttribute() {}, style: { setProperty(k, v) { this[k] = v } } }
       nodes.push(node)
       return node
     }
@@ -103,6 +103,9 @@ test('portfolio UI drops late data after reconnect and distinguishes missing quo
     language.language = language.locale = code
     handlers['damla:language']()
     assert.equal(root.hidden, false)
+    const mix = nodes.find(n => n.className === 'cost-ring').style['--mix']
+    assert.match(mix, /^conic-gradient/)
+    assert.doesNotMatch(mix, /NaN|undefined/)
     assert.ok(nodes.some(n => n.textContent === target.issuer))
     assert.ok(nodes.some(n => n.textContent === missing))
   }
