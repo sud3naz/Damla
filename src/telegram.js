@@ -112,10 +112,9 @@ export function createTelegram(db, {
       return { challenge: id, expires, chat: pair?.chat || '-', message }
     }
     const item = challenges.get(challenge)
-    if (action !== 'verify' || !item || item.pending || user !== item.user || typeof signature !== 'string') denied()
+    if (action !== 'verify' || !item || item.verifying || user !== item.user || typeof signature !== 'string') denied()
     const bytes = Buffer.from(signature, 'base64')
     if (bytes.length !== 64 || !Keypair.fromPublicKey(user).verifyMessage(item.message, bytes)) denied()
-    if (item.verifying) denied()
     item.verifying = true
     const account = await loadAccount(NETWORKS.testnet, user)
     const master = account?.signers?.find(s => s.key === user)
@@ -124,8 +123,6 @@ export function createTelegram(db, {
     if (challenges.get(challenge) !== item || item.expires <= now() || (item.pair && codes.get(item.code) !== item.pair)) denied()
     // Invalidate sibling requests, including proofs waiting on Horizon.
     for (const [id, pending] of challenges) if (pending.user === user) challenges.delete(id)
-    // A confirmed preference supersedes older prompts, even during Horizon I/O.
-    for (const [id, row] of challenges) if (row.user === user) challenges.delete(id)
     if (!item.pair) {
       remove.run(user)
       return { enabled: false }

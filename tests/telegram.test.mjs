@@ -42,7 +42,8 @@ function fixture(t) {
     db.prepare(`INSERT INTO txs(plan_id,idx,kind,hash,seq,min_time,max_time,min_seq_age,xdr,status,receipts)
         VALUES(?,1,'buy',?,'2',1,2,0,'SECRET',?,'["1.7","2.1"]')`).run(id, 'a'.repeat(64), status)
   }
-  return { tg, db, plan, config, user, messages, outcomes, command, pair, challenge, verify, advance: s => { time += s }, revoke: () => { weight = 0 } }
+  const sign = message => Buffer.from(key.signMessage(message)).toString('base64')
+  return { sign, tg, db, plan, config, user, messages, outcomes, command, pair, challenge, verify, advance: s => { time += s }, revoke: () => { weight = 0 } }
 }
 
 test('Telegram stays off without credentials and rejects mainnet, groups, invalid proofs and replays', async t => {
@@ -121,4 +122,57 @@ test('a signed opt-out invalidates outstanding link prompts for this wallet',asy
   await f.verify(await f.challenge('', 'disable'))
   await assert.rejects(f.verify(old), /verification/)
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM tg_links').get().n,0)
+})
+
+test('simultaneous verifications consume a Telegram pairing code only once', async t => {
+  const f = fixture(t)
+  const code = await f.pair()
+  const first = await f.challenge(code)
+  const sibling = await f.challenge(code)
+  const results = await Promise.allSettled([f.verify(first), f.verify(first), f.verify(sibling)])
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM tg_links').get().n, 1)
+  await assert.rejects(f.challenge(code), /verification/)
+})
+
+test('Telegram UI checks intent before asking the wallet and connects through the real handler', async t => {
+  const { readFileSync } = await import('node:fs')
+  const { runInNewContext } = await import('node:vm')
+  const f = fixture(t)
+  const nodes = []
+  function element(tag) {
+    const el = { tag, append() {}, replaceChildren() {}, setAttribute() {} }
+    nodes.push(el)
+    return el
+  }
+  const document = { getElementById: () => element('root'), createElement: element, addEventListener() {} }
+  let altered = true, signatures = 0
+  const wallet = {
+    address: f.user, network, apiBase: '', refresh: async () => f.user, passphrase: () => 'testnet',
+    api: { async signMessage(message) {
+      signatures++
+      return { signedMessage: f.sign(message), signerAddress: f.user }
+    } }
+  }
+  async function fetch(url, options) {
+    assert.equal(url, '/api/telegram')
+    const result = await f.tg.handle(JSON.parse(options.body))
+    if (altered && result.message) result.message += ' altered'
+    return { ok: true, json: async () => result }
+  }
+  const window = { damlaWallet: wallet, damlaI18n: { language: 'en' } }
+  runInNewContext(readFileSync(new URL('../telegram.js', import.meta.url), 'utf8'), { document, window, fetch, AbortSignal })
+  await new Promise(resolve => setImmediate(resolve))
+  const input = nodes.find(el => el.tag === 'input')
+  const enable = nodes.find(el => el.textContent === 'Enable')
+  const code = await f.pair()
+  input.value = code
+  await enable.onclick()
+  assert.equal(signatures, 0)
+  altered = false
+  input.value = code
+  await enable.onclick()
+  assert.equal(signatures, 1)
+  assert.equal(f.db.prepare('SELECT wallet FROM tg_links').get().wallet, f.user)
+  assert.equal(input.value, '')
 })
